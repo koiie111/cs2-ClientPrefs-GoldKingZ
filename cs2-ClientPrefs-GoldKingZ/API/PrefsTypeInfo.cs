@@ -10,6 +10,8 @@ internal sealed class PrefsTypeInfo
     public const string NameColumn = "PlayerName";
     public const string PkColumn = "PlayerSteamID";
     public const string DateColumn = "DateAndTime";
+    // The dollar sign keeps this storage-only column distinct from consumer C# properties.
+    public const string SeenColumn = "ClientPrefs$LastSeen";
 
     private static readonly string[] ReservedNames = { NameColumn, PkColumn, DateColumn };
 
