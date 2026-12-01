@@ -35,6 +35,11 @@ Shared player Preferences API Per-Plugin Isolation With [Cookies(SQLite) + MySQL
 
 ## 📥 Installation
 
+SQLite opens and checks its schema in the background after `CreatePrefs` returns.
+Until the initial read completes, `TryGetValue` returns `false`.
+An initialization error is logged and records stay unavailable for that store.
+After resolving the storage error, call `Refresh()` or register the store again.
+
 ### Plugin Installation
 
 1. Download the latest `ClientPrefs-GoldKingZ.x.x.x.zip` release

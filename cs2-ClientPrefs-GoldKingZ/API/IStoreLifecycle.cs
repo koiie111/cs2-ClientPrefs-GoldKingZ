@@ -8,16 +8,15 @@ internal interface IStoreLifecycle
     string StoreKey   { get; }
     string TableName  { get; }
 
-    Task LoadPlayerAsync(CCSPlayerController? player);
-    Task OnPlayerDisconnectAsync(int slot);
-    Task OnMapEndAsync();
+    void LoadPlayer(int slot, ulong steamId, string name);
+    void OnPlayerDisconnect(int slot, string? name);
+    void OnMapEnd(Func<int, ulong, bool> isConnected);
 
-    void ForceSaveAndClear();
     void Refresh();
     void ForceSaveSlot(int slot, Action<bool>? done = null);
     void DropSlot(int slot, Action<bool>? done = null);
     void DropSteam(ulong steamId, Action<bool>? done = null);
-    void Unload();
+    Task Close();
 
     bool IsPlayerReady(int slot, ulong steamId);
 

@@ -27,9 +27,18 @@ internal sealed class CookiesDatabase
                 db = new CookiesDatabase(full);
                 _registry[full] = db;
             }
-            db._refCount++;
-            db.Open(debug);
-            return db;
+            try
+            {
+                db.Open(debug);
+                db._refCount++;
+                return db;
+            }
+            catch
+            {
+                db.Connection?.Dispose();
+                _registry.Remove(full);
+                throw;
+            }
         }
     }
 
@@ -62,40 +71,24 @@ internal sealed class CookiesDatabase
 
     public void Release(Action<string, bool> debug)
     {
-        bool doClose = false;
         lock (_registryLock)
         {
-            if (_refCount > 0) _refCount--;
-            if (_refCount > 0) return;
+            if (--_refCount != 0) return;
             _registry.Remove(_path);
-            doClose = true;
-        }
-
-        if (!doClose) return;
-        
-        var conn = Connection;
-        if (conn != null)
-        {
-            WriteLock.Wait();
+            // All stores release after their own queued work has finished.
             try
             {
-                try
-                {
-                    using (var cmd = conn.CreateCommand())
-                    { cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)"; cmd.ExecuteNonQuery(); }
-                    using (var cmd = conn.CreateCommand())
-                    { cmd.CommandText = "PRAGMA journal_mode = DELETE"; cmd.ExecuteNonQuery(); }
-                }
-                catch { }
-
-                conn.Close();
-                conn.Dispose();
-                Connection = null!;
+                using var cmd = Connection.CreateCommand();
+                cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)";
+                cmd.ExecuteNonQuery();
+                cmd.CommandText = "PRAGMA journal_mode = DELETE";
+                cmd.ExecuteNonQuery();
             }
-            finally { WriteLock.Release(); }
-        }
+            catch { }
+            finally { Connection.Dispose(); }
 
-        _open = false;
-        debug($"SQLite file closed: {_path}", false);
+            _open = false;
+            debug($"SQLite file closed: {_path}", false);
+        }
     }
 }
