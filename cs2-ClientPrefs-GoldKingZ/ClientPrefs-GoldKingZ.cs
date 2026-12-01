@@ -1,7 +1,6 @@
 using ClientPrefs_GoldKingZ.Shared;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
-using CounterStrikeSharp.API.Core.Capabilities;
 
 namespace ClientPrefs_GoldKingZ;
 
@@ -24,7 +23,7 @@ public sealed class MainPlugin : BasePlugin
     public override void Load(bool hotReload)
     {
         Instance = this;
-        Capabilities.RegisterPluginCapability(ClientPrefsApi.Capability, () => _api);
+        ClientPrefsApi.Attach(_api);
 
         RegisterEventHandler<EventPlayerConnectFull>(OnPlayerConnectFull);
         RegisterListener<Listeners.OnClientDisconnect>(OnPlayerDisconnect);
@@ -34,6 +33,7 @@ public sealed class MainPlugin : BasePlugin
 
     public override void Unload(bool hotReload)
     {
+        ClientPrefsApi.Detach(_api);
         _api.UnloadAllStores();
     }
 

@@ -24,6 +24,8 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         public bool Ready;
         public bool GoneRetryUsed;
         public int Writes;
+        public Task<Backend>? CookiesReceipt;
+        public Task<Backend>? MySqlReceipt;
     }
 
     private readonly PrefsTypeInfo _info = PrefsTypeInfo.Of<T>();
@@ -38,6 +40,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     private Task _tail;
     private readonly List<Task> _reads = new();
     private Task<bool>? _cookiesReady;
+    private readonly CancellationTokenSource _closing = new();
     private bool _closed;
 
     public string PluginName { get; }
@@ -47,7 +50,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     public PrefsStore(string pluginName, string storeKey, string tableName,
                       ClientPrefsOptions opts, CookiesBackend<T>? cookies,
                       Action<string, bool> debug, ClientPrefsApiImpl api,
-                      Task predecessor, string oldCookiesDir)
+                      Task predecessor)
     {
         PluginName = pluginName;
         StoreKey = storeKey;
@@ -61,12 +64,6 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
         _cookiesReady = Queue(async () =>
         {
-            try
-            {
-                if (Directory.Exists(oldCookiesDir)) Directory.Delete(oldCookiesDir, true);
-            }
-            catch (Exception ex) { if (DebugEnabled) _debug($"Old cookies folder: {ex.Message}", false); }
-
             var ready = _cookies?.Initialize() ?? true;
             if (_hasMySql)
             {
@@ -116,17 +113,18 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         return task;
     }
 
-    private static Task<TResult> OnGameThread<TResult>(Func<TResult> action)
+    private Task<TResult> OnGameThread<TResult>(Func<TResult> action)
     {
         // CounterStrikeSharp's task can run its continuations inline. A storage
         // continuation must return to the worker before it touches a backend.
         var completion = new TaskCompletionSource<TResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         Server.NextWorldUpdate(() =>
         {
+            if (_closed) return;
             try { completion.SetResult(action()); }
             catch (Exception ex) { completion.SetException(ex); }
         });
-        return completion.Task;
+        return completion.Task.WaitAsync(_closing.Token);
     }
 
     private T Clone(T src) => (T)_info.Clone(src);
@@ -196,9 +194,10 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         if (MySqlOn)
         {
             var row = await _mysql!.LoadAsync(steamId, fast: true);
-            if (row.HasValue && row.Value.date > date)
+            if (row.HasValue && row.Value.date >= date)
             {
                 payload = Clone(row.Value.payload);
+                name = row.Value.name;
                 date = row.Value.date;
             }
         }
@@ -305,14 +304,19 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         _ = QueueRead(async () =>
         {
             (string name, DateTime date, T payload)? cookie = null;
-            (DateTime date, T payload)? mysql = null;
+            (string name, DateTime date, T payload)? mysql = null;
+            if (_closing.IsCancellationRequested) return false;
             var readable = !CookiesOn || CookiesReady;
             try
             {
                 if (CookiesOn && readable) cookie = _cookies!.GetCached(steamId);
                 if (MySqlOn) mysql = await _mysql!.LoadAsync(steamId);
             }
-            catch (Exception ex) { _debug($"Load {steamId} failed: {ex.Message}", true); }
+            catch (Exception ex)
+            {
+                readable = false;
+                _debug($"Load {steamId} failed: {ex.Message}", true);
+            }
             Server.NextWorldUpdate(() =>
             {
                 if (!_api.Readiness.IsCurrent(session) || !_bySlot.TryGetValue(slot, out var active)
@@ -352,7 +356,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     private bool CookiesReady => _cookiesReady is { IsCompletedSuccessfully: true, Result: true };
 
     private void FinishLoad(Envelope env, (string name, DateTime date, T payload)? cookie,
-                            (DateTime date, T payload)? mysql)
+                            (string name, DateTime date, T payload)? mysql)
     {
         var payload = new T();
         T? stored = cookie?.payload;
@@ -457,6 +461,11 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
             });
             return;
         }
+        if (_disconnected.TryGetValue(steamId, out var detached))
+        {
+            Deliver(Clone(detached.Payload));
+            return;
+        }
         if (_closed || Enabled == Backend.None) { Deliver(null); return; }
 
         _ = QueueRead(async () =>
@@ -518,8 +527,8 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     public async Task<(string name, DateTime date, Dictionary<string, object?> values)?> GetRawAsync(ulong steamId)
     {
         var env = FindBySteamId(steamId, out _);
-        if (env != null && env.Ready)
-            return (env.PlayerName, env.Date, ToDict(Clone(env.Payload)));
+        if (env is { Ready: true } || _disconnected.TryGetValue(steamId, out env))
+            return (env.PlayerName, env.Date, ToDict(env.Payload));
 
         if (_closed) return null;
         try
@@ -587,7 +596,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
             await OnGameThread(() =>
             {
-                foreach (var env in _bySlot.Values)
+                foreach (var env in _disconnected.Values.Concat(_bySlot.Values))
                 {
                     if (!env.Ready) continue;
                     if (Matches(env.Payload, env.PlayerName))
@@ -703,6 +712,24 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         var targets = Enabled;
         if (targets == Backend.None) { DeliverDone(done, false); return; }
 
+        if (_disconnected.TryGetValue(steamId, out var detached))
+        {
+            try
+            {
+                var payload = Clone(detached.Payload);
+                modify(payload);
+                detached.Payload = payload;
+                Save([Capture(detached, targets)]);
+                _ = ConfirmSave(detached, done);
+            }
+            catch (Exception ex)
+            {
+                _debug($"ModifyAndSave offline error: {ex.Message}", true);
+                DeliverDone(done, false);
+            }
+            return;
+        }
+
         _ = Queue(async () =>
         {
             var ok = false;
@@ -757,7 +784,11 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     {
         if (!_bySlot.TryGetValue(slot, out var env) || !env.Ready) { DeliverDone(done, false); return; }
         var targets = Dirty(env, Enabled);
-        if (targets == Backend.None) { DeliverDone(done, true); return; }
+        if (targets == Backend.None)
+        {
+            _ = ConfirmSave(env, done);
+            return;
+        }
         try
         {
             var player = Utilities.GetPlayerFromSlot(slot);
@@ -768,7 +799,26 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         {
             if (DebugEnabled) _debug($"Could not refresh name for slot {slot}: {ex.Message}", false);
         }
-        Save([Capture(env, targets)], done);
+        Save([Capture(env, targets)]);
+        _ = ConfirmSave(env, done);
+    }
+
+    private async Task ConfirmSave(Envelope env, Action<bool>? done)
+    {
+        if (done == null) return;
+        var cookies = env.CookiesReceipt;
+        var mysql = env.MySqlReceipt;
+        try
+        {
+            var cookieOk = cookies == null || ((await cookies.ConfigureAwait(false)) & Backend.Cookies) != 0;
+            var mysqlOk = mysql == null || ((await mysql.ConfigureAwait(false)) & Backend.MySql) != 0;
+            DeliverDone(done, cookieOk && mysqlOk);
+        }
+        catch (Exception ex)
+        {
+            _debug($"ForceSave failed: {ex.Message}", true);
+            DeliverDone(done, false);
+        }
     }
 
     public void DropPlayer(CCSPlayerController player, Action<bool>? done = null, bool All_Plugins = false)
@@ -828,14 +878,14 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
         var fresh = new Envelope { Session = env.Session, PlayerName = env.PlayerName, Date = DateTime.Now };
         _bySlot.Add(slot, fresh);
-        if (env.Ready || !CookiesOn || CookiesReady)
+        if (env.Ready || Enabled == Backend.None)
         {
             QueueDelete(env.SteamId, true, done);
             FinishLoad(fresh, null, null);
             return;
         }
 
-        // Cold SQLite may fail to open. Only expose writable defaults once the row
+        // A load may have failed. Only expose writable defaults once the row
         // has actually been deleted, otherwise a later save could replace it.
         QueueDelete(env.SteamId, true, done, ok =>
         {
@@ -854,8 +904,12 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
             bool ok = false;
             try { ok = await DeleteFromBackendsAsync(steamId); }
             catch (Exception ex) { _debug($"DropPlayer error: {ex.Message}", true); }
-            if (apply != null) Server.NextWorldUpdate(() => apply(ok));
-            DeliverDone(done, ok);
+            if (apply == null) DeliverDone(done, ok);
+            else Server.NextWorldUpdate(() =>
+            {
+                apply(ok);
+                DeliverDone(done, ok);
+            });
             return ok;
         });
     }
@@ -894,7 +948,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         return committed;
     }
 
-    private void Save(List<Write> writes, Action<bool>? done = null, bool cleanup = false)
+    private void Save(List<Write> writes, bool cleanup = false)
     {
         foreach (var row in writes)
         {
@@ -906,7 +960,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
             if ((row.Targets & Backend.MySql) != 0) env.MySqlBaseline = row.Payload;
             env.NeedsSave &= ~row.Targets;
         }
-        _ = Queue(async () =>
+        var receipt = Queue(async () =>
         {
             var committed = await WriteRows(writes);
             if (writes.Count != 0)
@@ -918,15 +972,19 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
                         var env = row.Owner!;
                         env.Writes--;
                         var failed = row.Targets & ~committed;
-                        if ((failed & Backend.Cookies) != 0 && ReferenceEquals(env.CookiesBaseline, row.Payload))
-                            env.NeedsSave |= Backend.Cookies;
-                        if ((failed & Backend.MySql) != 0 && ReferenceEquals(env.MySqlBaseline, row.Payload))
-                            env.NeedsSave |= Backend.MySql;
+                        if ((row.Targets & Backend.Cookies) != 0 && ReferenceEquals(env.CookiesBaseline, row.Payload))
+                        {
+                            env.CookiesReceipt = null;
+                            env.NeedsSave |= failed & Backend.Cookies;
+                        }
+                        if ((row.Targets & Backend.MySql) != 0 && ReferenceEquals(env.MySqlBaseline, row.Payload))
+                        {
+                            env.MySqlReceipt = null;
+                            env.NeedsSave |= failed & Backend.MySql;
+                        }
                         ForgetCleanDisconnected(env);
                     }
                 });
-            var ok = writes.All(row => (row.Targets & ~committed) == 0);
-            DeliverDone(done, ok);
 
             if (cleanup)
             {
@@ -935,8 +993,13 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
                 if (MySqlOn && _mysql != null)
                     await _mysql.DeleteOldAsync(_opts.PrefsAPI_MySqlAutoRemoveInactivePlayersOlderThanDays);
             }
-            return ok;
+            return committed;
         });
+        foreach (var row in writes)
+        {
+            if ((row.Targets & Backend.Cookies) != 0) row.Owner!.CookiesReceipt = receipt;
+            if ((row.Targets & Backend.MySql) != 0) row.Owner!.MySqlReceipt = receipt;
+        }
     }
 
     private void ForgetCleanDisconnected(Envelope env)
@@ -962,20 +1025,26 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         var writes = new List<Write>();
         foreach (var (slot, env) in _bySlot.ToArray())
         {
-            var targets = Dirty(env, mode);
-            if (targets == Backend.None || !isConnected(slot, env.SteamId))
+            var dirty = Dirty(env, Enabled);
+            if (dirty == Backend.None && env.Writes == 0)
             {
                 _bySlot.Remove(slot);
-                if (env.Ready && (env.Writes != 0 || Dirty(env, Enabled) != Backend.None))
-                    _disconnected[env.SteamId] = env;
                 continue;
             }
-            writes.Add(Capture(env, targets));
+            if (!isConnected(slot, env.SteamId))
+            {
+                _bySlot.Remove(slot);
+                _disconnected[env.SteamId] = env;
+                continue;
+            }
+
+            var targets = dirty & mode;
+            if (targets != Backend.None) writes.Add(Capture(env, targets));
         }
 
         foreach (var (steamId, env) in _disconnected.ToArray())
         {
-            var targets = Dirty(env, mode);
+            var targets = Dirty(env, Enabled);
             if (targets == Backend.None) continue;
             if (env.GoneRetryUsed)
             {
@@ -1025,6 +1094,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     {
         if (_closed) return _tail;
         _closed = true;
+        _closing.Cancel();
         var writes = CollectAndClear();
         return Queue(async () =>
         {

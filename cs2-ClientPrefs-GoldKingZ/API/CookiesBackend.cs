@@ -269,7 +269,7 @@ internal sealed class CookiesBackend<T> where T : class, new()
 
         var keepCols = new List<string> { PrefsTypeInfo.NameColumn, PrefsTypeInfo.PkColumn, PrefsTypeInfo.DateColumn };
         keepCols.AddRange(_info.Props.Select(p => p.Name).Where(n => existingCols.Contains(n)));
-        var colList = string.Join(", ", keepCols);
+        var colList = string.Join(", ", keepCols.Where(existingCols.Contains));
 
         using var tx = Conn.BeginTransaction();
         try

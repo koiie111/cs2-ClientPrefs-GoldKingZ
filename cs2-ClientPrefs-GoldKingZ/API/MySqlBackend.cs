@@ -317,12 +317,12 @@ internal sealed class MySqlBackend<T> where T : class, new()
         return cmd;
     }
 
-    public async Task<(DateTime date, T payload)?> LoadAsync(ulong steamId, bool fast = false)
+    public async Task<(string name, DateTime date, T payload)?> LoadAsync(ulong steamId, bool fast = false)
     {
         var conns = await (fast ? GetAllConnectionsFastAsync() : GetAllConnectionsAsync());
-        if (conns.Count == 0) return null;
+        bool readSucceeded = false;
 
-        (DateTime date, T payload)? best = null;
+        (string name, DateTime date, T payload)? best = null;
         string bestKey = "";
 
         foreach (var (key, conn) in conns)
@@ -336,7 +336,11 @@ internal sealed class MySqlBackend<T> where T : class, new()
                 cmd.Parameters.Add("@id", MySqlDbType.UInt64).Value = steamId;
 
                 await using var reader = await cmd.ExecuteReaderAsync();
-                if (!await reader.ReadAsync()) continue;
+                if (!await reader.ReadAsync())
+                {
+                    readSucceeded = true;
+                    continue;
+                }
 
                 var date = reader.GetDateTime(PrefsTypeInfo.DateColumn);
 
@@ -347,9 +351,10 @@ internal sealed class MySqlBackend<T> where T : class, new()
                     {
                         try { p.SetValue(obj, ReadColumn(reader, p)); } catch { }
                     }
-                    best = (date, obj);
+                    best = (reader.GetString(PrefsTypeInfo.NameColumn), date, obj);
                     bestKey = key;
                 }
+                readSucceeded = true;
             }
             catch (Exception ex)
             {
@@ -364,6 +369,7 @@ internal sealed class MySqlBackend<T> where T : class, new()
         if (best != null && conns.Count > 1)
             _debug($"MySQL: newest row for {steamId} came from [{bestKey}] ({best.Value.date:yyyy-MM-dd HH:mm:ss})", false);
 
+        if (!readSucceeded) throw new InvalidOperationException($"No MySQL endpoint could read '{_tableName}'.");
         return best;
     }
 

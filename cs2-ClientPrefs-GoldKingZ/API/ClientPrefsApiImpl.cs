@@ -43,7 +43,6 @@ internal sealed class ClientPrefsApiImpl : IClientPrefsApi
         };
 
         _ = PrefsTypeInfo.Of<T>();
-        var oldCookiesDir = Path.Combine(plugin.ModuleDirectory, "cookies");
         var dbPath = Path.Combine(_core.ModuleDirectory, pluginName, "cookies.db");
         var cookies = options.PrefsAPI_CookiesEnable == PrefsAPI_SaveMode.Disabled
             ? null : new CookiesBackend<T>(dbPath, tableName, debug);
@@ -53,7 +52,7 @@ internal sealed class ClientPrefsApiImpl : IClientPrefsApi
         _closing.TryGetValue(storeKey, out var predecessor);
         var store = new PrefsStore<T>(
             pluginName, storeKey, tableName, options, cookies, debug, this,
-            predecessor ?? Task.CompletedTask, oldCookiesDir);
+            predecessor ?? Task.CompletedTask);
         Volatile.Write(ref _stores, [.. All, store]);
         Readiness.StoresChanged();
         return store;
@@ -73,6 +72,15 @@ internal sealed class ClientPrefsApiImpl : IClientPrefsApi
     {
         Readiness.ClearAll();
         foreach (var store in All) Remove(store);
+        // The host can terminate or load a new core as soon as Unload returns.
+        // Consumers still close asynchronously during their ordinary hot reload.
+        var drain = Task.WhenAll(_closing.Values);
+        try
+        {
+            if (!drain.Wait(TimeSpan.FromSeconds(10)))
+                MainPlugin.DebugCore("Core unload timed out after 10s; pending storage writes are unconfirmed.");
+        }
+        catch (AggregateException ex) { MainPlugin.DebugCore($"Core unload failed: {ex.GetBaseException().Message}"); }
     }
 
     private static readonly Regex _sanitizer = new(@"[^A-Za-z0-9_]", RegexOptions.Compiled);

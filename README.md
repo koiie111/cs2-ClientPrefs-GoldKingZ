@@ -40,6 +40,8 @@ Until the initial read completes, `TryGetValue` returns `false`.
 An initialization error is logged and records stay unavailable for that store.
 After resolving the storage error, call `Refresh()` or register the store again.
 
+If every configured MySQL endpoint fails to read, the player stays unavailable. After service recovers, reconnect the player or call `Refresh()`. When upgrading the core and its shared DLL, perform a normal server restart. For a core-only hot reload, reload dependent plugins afterwards so they register their stores with the new core. Core unload allows up to 10 seconds for queued storage operations and logs a warning if writes remain unconfirmed.
+
 ### Plugin Installation
 
 1. Download the latest `ClientPrefs-GoldKingZ.x.x.x.zip` release
