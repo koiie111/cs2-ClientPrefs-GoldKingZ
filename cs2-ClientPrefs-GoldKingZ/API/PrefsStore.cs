@@ -992,7 +992,10 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     private List<Write> CollectAndClear()
     {
         var writes = new List<Write>();
-        foreach (var env in _bySlot.Values.Concat(_disconnected.Values).DistinctBy(env => env.SteamId))
+        // A reconnect may still have a loading envelope in the slot while its
+        // previous connection owns unsaved data.
+        var active = _bySlot.Values.Where(env => env.Ready);
+        foreach (var env in active.Concat(_disconnected.Values).DistinctBy(env => env.SteamId))
         {
             var targets = Dirty(env, Enabled);
             if (env.Writes != 0) targets |= Enabled;
