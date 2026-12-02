@@ -7,17 +7,16 @@ namespace ClientPrefs_GoldKingZ;
 internal sealed class ClientPrefsApiImpl : IClientPrefsApi
 {
     private readonly BasePlugin _core;
-    private readonly List<IStoreLifecycle> _stores = new();
-    private readonly object _storesLock = new();
+    private IStoreLifecycle[] _stores = [];
+    private readonly Dictionary<string, Task> _closing = new(StringComparer.Ordinal);
 
-    internal IEnumerable<IStoreLifecycle> All
-    {
-        get { lock (_storesLock) return _stores.ToList(); }
-    }
+    internal IStoreLifecycle[] All => Volatile.Read(ref _stores);
+    internal PlayerReadiness Readiness { get; }
 
     public ClientPrefsApiImpl(BasePlugin core)
     {
         _core = core;
+        Readiness = new PlayerReadiness(() => All);
     }
 
     public IPrefsStore<T> CreatePrefs<T>(BasePlugin plugin, ClientPrefsOptions options)
@@ -43,84 +42,45 @@ internal sealed class ClientPrefsApiImpl : IClientPrefsApi
             Con.WriteLine($"{Con.Bold}{Con.HotPink}{prefix}{Con.Reset} {Con.HotPink}{msg}");
         };
 
-        try
-        {
-            var oldCookiesDir = Path.Combine(plugin.ModuleDirectory, "cookies");
-            if (Directory.Exists(oldCookiesDir))
-            {
-                Directory.Delete(oldCookiesDir, true);
-                debug($"Removed Old Cookies Folder (Moved To Core): {oldCookiesDir}", false);
-            }
-        }
-        catch
-        {
-        }
+        _ = PrefsTypeInfo.Of<T>();
+        var dbPath = Path.Combine(_core.ModuleDirectory, pluginName, "cookies.db");
+        var cookies = options.PrefsAPI_CookiesEnable == PrefsAPI_SaveMode.Disabled
+            ? null : new CookiesBackend<T>(dbPath, tableName, debug);
 
-        MainPlugin.DebugCore($"CreatePrefs<{typeName}> Registered By '{pluginName}' -> table '{tableName}'");
-
-        CookiesBackend<T>? cookies = null;
-        if (options.PrefsAPI_CookiesEnable != PrefsAPI_SaveMode.Disabled)
-        {
-            var dbPath = Path.Combine(_core.ModuleDirectory, pluginName, "cookies.db");
-            cookies = new CookiesBackend<T>(dbPath, tableName, debug);
-            cookies.Initialize();
-        }
-
-        MySqlBackend<T>? mysql = null;
-        if (options.PrefsAPI_MySqlEnable != PrefsAPI_SaveMode.Disabled)
-        {
-            mysql = new MySqlBackend<T>(tableName, options, debug);
-            _ = mysql.EnsureTableAsync();
-        }
-
+        var old = Array.Find(All, s => s.StoreKey == storeKey);
+        if (old != null) Remove(old);
+        _closing.TryGetValue(storeKey, out var predecessor);
         var store = new PrefsStore<T>(
-            plugin, pluginName, storeKey, tableName,
-            options, cookies, mysql, debug, () => All);
-
-        lock (_storesLock)
-        {
-            foreach (var old in _stores.Where(s => s.StoreKey == storeKey).ToList())
-            {
-                try { old.Unload(); } catch { }
-            }
-            _stores.RemoveAll(s => s.StoreKey == storeKey);
-            _stores.Add(store);
-        }
-
+            pluginName, storeKey, tableName, options, cookies, debug, this,
+            predecessor ?? Task.CompletedTask);
+        Volatile.Write(ref _stores, [.. All, store]);
+        Readiness.StoresChanged();
         return store;
     }
 
-    internal void ForceSaveAllStores()
+    internal void Remove(IStoreLifecycle store)
     {
-        MainPlugin.DebugCore("ForceSaveAllStores — Saving All Instances...");
-        foreach (var store in All)
-        {
-            try { store.ForceSaveAndClear(); } catch { }
-        }
-    }
-
-    internal void RefreshAllStores()
-    {
-        MainPlugin.DebugCore("RefreshAllStores — Saving + Reloading All Instances...");
-        foreach (var store in All)
-        {
-            try { store.Refresh(); } catch { }
-        }
+        if (!Array.Exists(All, s => ReferenceEquals(s, store))) return;
+        Volatile.Write(ref _stores, Array.FindAll(All, s => !ReferenceEquals(s, store)));
+        foreach (var (key, closing) in _closing.ToArray())
+            if (closing.IsCompletedSuccessfully) _closing.Remove(key);
+        _closing[store.StoreKey] = store.Close();
+        Readiness.StoresChanged(store);
     }
 
     internal void UnloadAllStores()
     {
-        MainPlugin.DebugCore("UnloadAllStores — Saving + Closing All Instances...");
-        List<IStoreLifecycle> snapshot;
-        lock (_storesLock)
+        Readiness.ClearAll();
+        foreach (var store in All) Remove(store);
+        // The host can terminate or load a new core as soon as Unload returns.
+        // Consumers still close asynchronously during their ordinary hot reload.
+        var drain = Task.WhenAll(_closing.Values);
+        try
         {
-            snapshot = _stores.ToList();
-            _stores.Clear();
+            if (!drain.Wait(TimeSpan.FromSeconds(10)))
+                MainPlugin.DebugCore("Core unload timed out after 10s; pending storage writes are unconfirmed.");
         }
-        foreach (var store in snapshot)
-        {
-            try { store.Unload(); } catch { }
-        }
+        catch (AggregateException ex) { MainPlugin.DebugCore($"Core unload failed: {ex.GetBaseException().Message}"); }
     }
 
     private static readonly Regex _sanitizer = new(@"[^A-Za-z0-9_]", RegexOptions.Compiled);

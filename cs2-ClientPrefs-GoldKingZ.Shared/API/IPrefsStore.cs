@@ -17,6 +17,16 @@ public sealed class PrefsSearchResult<TResult> where TResult : class, new()
 
 public interface IPrefsStore<T> where T : class, new()
 {
+    // These overloads retain the CLR signatures used by 1.0.3 consumers.
+    void ForceSave(CCSPlayerController player) => ForceSave(player, done: null, All_Plugins: false);
+    void ForceSave(int slot) => ForceSave(slot, done: null, All_Plugins: false);
+    void ForceSavePlayer_To_All_Instances(CCSPlayerController player) => ForceSave(player, done: null, All_Plugins: true);
+    void ForceSavePlayer_To_All_Instances(int slot) => ForceSave(slot, done: null, All_Plugins: true);
+    void DropPlayer(CCSPlayerController player) => DropPlayer(player, done: null, All_Plugins: false);
+    void DropPlayer(int slot) => DropPlayer(slot, done: null, All_Plugins: false);
+    void DropPlayer_To_All_Instances(CCSPlayerController player) => DropPlayer(player, done: null, All_Plugins: true);
+    void DropPlayer_To_All_Instances(int slot) => DropPlayer(slot, done: null, All_Plugins: true);
+
     // ##########################################################
     //  Read / Write — in-memory (instant)
     //  Returned data is a LIVE reference — changes are tracked

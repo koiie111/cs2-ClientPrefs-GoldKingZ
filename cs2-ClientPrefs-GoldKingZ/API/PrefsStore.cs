@@ -1,135 +1,157 @@
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Reflection;
 using ClientPrefs_GoldKingZ.Shared;
+using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 
 namespace ClientPrefs_GoldKingZ;
 
 internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : class, new()
 {
+    [Flags]
+    private enum Backend { None = 0, Cookies = 1, MySql = 2 }
+
     private sealed class Envelope
     {
-        public ulong    SteamId;
-        public string   PlayerName = "";
+        public required PlayerReadiness.Session Session;
+        public ulong SteamId => Session.SteamId;
+        public required string PlayerName;
         public DateTime Date;
-        public T        Payload = null!;
-        public T        Baseline = null!;
-        public bool     LoadedFromStorage;
-        public bool     HasBeenMutated;
-
-        public readonly object MergeGate = new();
-        public bool     CookiesApplied;
-        public DateTime CookiesDate = DateTime.MinValue;
-
-        public volatile bool StorageReady;
-
+        public T Payload = null!;
+        public T CookiesBaseline = null!;
+        public T MySqlBaseline = null!;
+        public Backend NeedsSave;
+        public bool Ready;
         public bool GoneRetryUsed;
+        public int Writes;
+        public Task<Backend>? CookiesReceipt;
+        public Task<Backend>? MySqlReceipt;
     }
 
     private readonly PrefsTypeInfo _info = PrefsTypeInfo.Of<T>();
     private readonly ClientPrefsOptions _opts;
     private readonly CookiesBackend<T>? _cookies;
-    private readonly MySqlBackend<T>?   _mysql;
+    private readonly bool _hasMySql;
+    private MySqlBackend<T>? _mysql;
     private readonly Action<string, bool> _debug;
-    private readonly Func<IEnumerable<IStoreLifecycle>> _allStores;
-
-    private readonly ConcurrentDictionary<int, Envelope> _bySlot = new();
+    private readonly ClientPrefsApiImpl _api;
+    private readonly Dictionary<int, Envelope> _bySlot = new();
+    private readonly Dictionary<ulong, Envelope> _disconnected = new();
+    private Task _tail;
+    private readonly List<Task> _reads = new();
+    private Task<bool>? _cookiesReady;
+    private readonly CancellationTokenSource _closing = new();
+    private bool _closed;
 
     public string PluginName { get; }
-    public string StoreKey   { get; }
-    public string TableName  { get; }
-    public BasePlugin Plugin { get; }
+    public string StoreKey { get; }
+    public string TableName { get; }
 
-    public PrefsStore(BasePlugin plugin, string pluginName, string storeKey, string tableName,
-                      ClientPrefsOptions opts, CookiesBackend<T>? cookies, MySqlBackend<T>? mysql,
-                      Action<string, bool> debug, Func<IEnumerable<IStoreLifecycle>> allStores)
+    public PrefsStore(string pluginName, string storeKey, string tableName,
+                      ClientPrefsOptions opts, CookiesBackend<T>? cookies,
+                      Action<string, bool> debug, ClientPrefsApiImpl api,
+                      Task predecessor)
     {
-        Plugin = plugin;
         PluginName = pluginName;
         StoreKey = storeKey;
         TableName = tableName;
         _opts = opts;
         _cookies = cookies;
-        _mysql = mysql;
+        _hasMySql = opts.PrefsAPI_MySqlEnable != PrefsAPI_SaveMode.Disabled;
         _debug = debug;
-        _allStores = allStores;
+        _api = api;
+        _tail = predecessor;
+
+        _cookiesReady = Queue(async () =>
+        {
+            var ready = _cookies?.Initialize() ?? true;
+            if (_hasMySql)
+            {
+                _mysql = new MySqlBackend<T>(TableName, _opts, _debug);
+                await _mysql.EnsureTableAsync();
+            }
+            return ready;
+        });
     }
 
     private bool CookiesOn => _opts.PrefsAPI_CookiesEnable != PrefsAPI_SaveMode.Disabled && _cookies != null;
-    private bool MySqlOn   => _opts.PrefsAPI_MySqlEnable   != PrefsAPI_SaveMode.Disabled && _mysql   != null;
+    private bool MySqlOn => _hasMySql && _opts.PrefsAPI_MySqlEnable != PrefsAPI_SaveMode.Disabled;
+    private bool DebugEnabled => _opts.PrefsAPI_DebugEnable;
+    private Backend Enabled => (CookiesOn ? Backend.Cookies : Backend.None) |
+                               (MySqlOn ? Backend.MySql : Backend.None);
+    private Backend SaveMode(PrefsAPI_SaveMode mode) =>
+        (CookiesOn && _opts.PrefsAPI_CookiesEnable == mode ? Backend.Cookies : Backend.None) |
+        (MySqlOn && _opts.PrefsAPI_MySqlEnable == mode ? Backend.MySql : Backend.None);
+
+    // All enqueues happen on the game thread. The queue orders storage effects, including
+    // table-wide maintenance and hot replacement. Workers never wait for the queue on that thread.
+    private Task<TResult> Queue<TResult>(Func<Task<TResult>> work)
+    {
+        var previous = _reads.Count == 0 ? _tail : Task.WhenAll([_tail, .. _reads]);
+        _reads.Clear();
+        var task = Task.Run(async () =>
+        {
+            try { await previous.ConfigureAwait(false); }
+            catch { /* The individual operation reports its failure. */ }
+            return await work().ConfigureAwait(false);
+        });
+        _tail = task;
+        return task;
+    }
+
+    private Task<TResult> QueueRead<TResult>(Func<Task<TResult>> work)
+    {
+        var previous = _tail;
+        var task = Task.Run(async () =>
+        {
+            try { await previous.ConfigureAwait(false); }
+            catch { /* The individual operation reports its failure. */ }
+            return await work().ConfigureAwait(false);
+        });
+        _reads.RemoveAll(read => read.IsCompleted);
+        _reads.Add(task);
+        return task;
+    }
+
+    private Task<TResult> OnGameThread<TResult>(Func<TResult> action)
+    {
+        // CounterStrikeSharp's task can run its continuations inline. A storage
+        // continuation must return to the worker before it touches a backend.
+        var completion = new TaskCompletionSource<TResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Server.NextWorldUpdate(() =>
+        {
+            if (_closed) return;
+            try { completion.SetResult(action()); }
+            catch (Exception ex) { completion.SetException(ex); }
+        });
+        return completion.Task.WaitAsync(_closing.Token);
+    }
 
     private T Clone(T src) => (T)_info.Clone(src);
-
     private string DumpValues(T payload) =>
         string.Join(", ", _info.Props.Select(p => $"{p.Name}={p.GetValue(payload)}"));
-
-    private static CCSPlayerController? FindPlayerBySlot(int slot)
-    {
-        try
-        {
-            var p = CounterStrikeSharp.API.Utilities.GetPlayerFromSlot(slot);
-            return p != null && p.IsValid && !p.IsBot && !p.IsHLTV ? p : null;
-        }
-        catch { return null; }
-    }
-
-    private void CopyInto(T src, T dst)
-    {
-        foreach (var p in _info.Props)
-        {
-            var v = p.GetValue(src);
-            if (v != null) p.SetValue(dst, v);
-        }
-    }
-
-    private bool IsDirty(Envelope env)
-    {
-        if (env.HasBeenMutated || env.LoadedFromStorage) return true;
-        if (_info.DiffersFromBaseline(env.Payload, env.Baseline))
-        {
-            env.HasBeenMutated = true;
-            return true;
-        }
-        return false;
-    }
-
-    private static void MarkClean(Envelope env, T savedSnapshot)
-    {
-        env.Baseline = savedSnapshot;
-        env.LoadedFromStorage = false;
-        env.HasBeenMutated = false;
-    }
-
-    private void MarkMutatedIfChanged(Envelope env)
-    {
-        if (!env.HasBeenMutated && _info.DiffersFromBaseline(env.Payload, env.Baseline))
-            env.HasBeenMutated = true;
-    }
-
-    private void RefreshName(Envelope env, int slot)
-    {
-        try
-        {
-            var live = FindPlayerBySlot(slot);
-            if (live != null && !string.IsNullOrEmpty(live.PlayerName))
-                env.PlayerName = live.PlayerName;
-        }
-        catch { }
-    }
 
     private Envelope? FindBySteamId(ulong steamId, out int slot)
     {
         foreach (var kv in _bySlot)
         {
-            if (kv.Value.SteamId == steamId)
-            {
-                slot = kv.Key;
-                return kv.Value;
-            }
+            if (kv.Value.SteamId != steamId) continue;
+            slot = kv.Key;
+            return kv.Value;
         }
         slot = -1;
         return null;
+    }
+
+    private Backend Dirty(Envelope env, Backend targets)
+    {
+        if (!env.Ready || targets == Backend.None) return Backend.None;
+        var dirty = env.NeedsSave & targets;
+        if ((targets & Backend.Cookies) != 0 && (dirty & Backend.Cookies) == 0 &&
+            _info.DiffersFromBaseline(env.Payload, env.CookiesBaseline)) dirty |= Backend.Cookies;
+        if ((targets & Backend.MySql) != 0 && (dirty & Backend.MySql) == 0 &&
+            _info.DiffersFromBaseline(env.Payload, env.MySqlBaseline)) dirty |= Backend.MySql;
+        return dirty;
     }
 
     private Dictionary<string, object?> ToDict(T payload)
@@ -158,7 +180,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         string name = "";
         DateTime date = DateTime.MinValue;
 
-        if (CookiesOn)
+        if (CookiesOn && CookiesReady)
         {
             var cached = _cookies!.GetCached(steamId);
             if (cached.HasValue)
@@ -172,9 +194,10 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         if (MySqlOn)
         {
             var row = await _mysql!.LoadAsync(steamId, fast: true);
-            if (row.HasValue && row.Value.date > date)
+            if (row.HasValue && row.Value.date >= date)
             {
                 payload = Clone(row.Value.payload);
+                name = row.Value.name;
                 date = row.Value.date;
             }
         }
@@ -182,19 +205,11 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         return payload == null ? null : (name, date, payload);
     }
 
-    private async Task<bool> PersistSnapshotAsync(bool saveCookie, bool saveMySql, ulong steamId, string name, DateTime date, T snapshot)
-    {
-        bool cookieOk = !saveCookie || await _cookies!.SaveAsync(steamId, name, date, snapshot);
-        bool mysqlOk  = !saveMySql  || await _mysql!.SaveAsync  (steamId, name, date, snapshot);
-        return cookieOk && mysqlOk;
-    }
-
     private async Task<bool> DeleteFromBackendsAsync(ulong steamId)
     {
-        bool ok = true;
-        if (CookiesOn) await _cookies!.DeleteAsync(steamId);
-        if (MySqlOn)   ok = await _mysql!.DeleteAsync(steamId);
-        return ok;
+        var cookieOk = !CookiesOn || (CookiesReady && _cookies!.Delete(steamId));
+        var mysqlOk = !MySqlOn || (_mysql != null && await _mysql.DeleteAsync(steamId));
+        return cookieOk && mysqlOk;
     }
 
     private void DeliverDone(Action<bool>? done, bool ok)
@@ -206,12 +221,22 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         });
     }
 
-    private void RunOnAllStores(Action<IStoreLifecycle, Action<bool>> op, Action<bool>? done)
+    private void RunOnAllStores(Action<IStoreLifecycle, Action<bool>?> op, Action<bool>? done)
     {
-        var stores = _allStores().ToList();
-        if (stores.Count == 0) { DeliverDone(done, false); return; }
+        var stores = _api.All;
+        if (stores.Length == 0) { DeliverDone(done, false); return; }
 
-        int remaining = stores.Count;
+        if (done == null)
+        {
+            foreach (var store in stores)
+            {
+                try { op(store, null); }
+                catch (Exception ex) { _debug($"Operation on {store.TableName} failed: {ex.Message}", true); }
+            }
+            return;
+        }
+
+        int remaining = stores.Length;
         bool allOk = true;
 
         foreach (var store in stores)
@@ -233,215 +258,134 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     }
 
     public bool IsPlayerReady(int slot, ulong steamId) =>
-        _bySlot.TryGetValue(slot, out var env) && env.SteamId == steamId && env.StorageReady;
-
-    private bool AllStoresReady(int slot, ulong steamId)
-    {
-        foreach (var store in _allStores())
-            if (!store.IsPlayerReady(slot, steamId)) return false;
-        return true;
-    }
+        _bySlot.TryGetValue(slot, out var env) && env.SteamId == steamId && env.Ready;
 
     public void OnPlayerLoaded(CCSPlayerController player, Action<CCSPlayerController, T> callback, bool All_Plugins = false)
     {
-        if (player == null || !player.IsValid || player.IsBot || player.IsHLTV) return;
-
-        var slot = player.Slot;
-        var steamId = player.SteamID;
-
-        void TryRun(int attempt)
+        if (_closed || player is not { IsValid: true, IsBot: false, IsHLTV: false }) return;
+        var session = _api.Readiness.Get(player.Slot, player.SteamID);
+        _api.Readiness.Add(session, this, All_Plugins, live =>
         {
-            CounterStrikeSharp.API.Server.NextFrame(() =>
+            if (!_bySlot.TryGetValue(session.Slot, out var env) || !env.Ready || env.SteamId != session.SteamId)
+                return;
+            try { callback(live, env.Payload); }
+            catch (Exception ex) { _debug($"OnPlayerLoaded callback error: {ex.Message}", true); }
+        });
+    }
+
+    public void LoadPlayer(int slot, ulong steamId, string name) =>
+        LoadPlayer(slot, steamId, name, reload: _opts.PrefsAPI_ReloadOnReconnect);
+
+    private void LoadPlayer(int slot, ulong steamId, string name, bool reload)
+    {
+        if (_closed) return;
+        var session = _api.Readiness.Get(slot, steamId);
+        if (_bySlot.TryGetValue(slot, out var current) && ReferenceEquals(current.Session, session)) return;
+
+        if (current != null) OnPlayerDisconnect(slot, null);
+        var moved = FindBySteamId(steamId, out var oldSlot);
+        if (moved != null && oldSlot != slot) OnPlayerDisconnect(oldSlot, null);
+        _disconnected.TryGetValue(steamId, out var previous);
+        if (previous is { Ready: true } && !reload)
+        {
+            RestoreDisconnected(previous, session, name);
+            return;
+        }
+
+        var env = new Envelope { Session = session, PlayerName = name, Date = DateTime.Now };
+        _bySlot[slot] = env;
+        if (previous == null && !MySqlOn && (!CookiesOn || (_tail.IsCompletedSuccessfully && CookiesReady)))
+        {
+            FinishLoad(env, CookiesOn ? _cookies!.GetCached(steamId) : null, null);
+            return;
+        }
+
+        _api.Readiness.Started(session, this);
+        _ = QueueRead(async () =>
+        {
+            (string name, DateTime date, T payload)? cookie = null;
+            (string name, DateTime date, T payload)? mysql = null;
+            if (_closing.IsCancellationRequested) return false;
+            var readable = !CookiesOn || CookiesReady;
+            try
             {
-                try
+                if (CookiesOn && readable) cookie = _cookies!.GetCached(steamId);
+                if (MySqlOn) mysql = await _mysql!.LoadAsync(steamId);
+            }
+            catch (Exception ex)
+            {
+                readable = false;
+                _debug($"Load {steamId} failed: {ex.Message}", true);
+            }
+            Server.NextWorldUpdate(() =>
+            {
+                if (!_api.Readiness.IsCurrent(session) || !_bySlot.TryGetValue(slot, out var active)
+                    || !ReferenceEquals(active, env)) return;
+
+                if (_disconnected.TryGetValue(steamId, out var unsaved) && Dirty(unsaved, Enabled) != Backend.None)
                 {
-                    var live = FindPlayerBySlot(slot);
-                    if (live == null || live.SteamID != steamId) return;
-
-                    bool ready = All_Plugins ? AllStoresReady(slot, steamId) : IsPlayerReady(slot, steamId);
-                    if (ready)
-                    {
-                        if (_bySlot.TryGetValue(slot, out var env) && env.SteamId == steamId)
-                        {
-                            callback(live, env.Payload);
-                            MarkMutatedIfChanged(env);
-                        }
-                        return;
-                    }
-
-                    if (attempt < 3000) TryRun(attempt + 1);
-                    else _debug($"OnPlayerLoaded slot {slot} — gave up waiting for load", true);
+                    RestoreDisconnected(unsaved, session, name);
+                    return;
                 }
+                if (!readable)
+                {
+                    _api.Readiness.Failed(session, this);
+                    return;
+                }
+                try { FinishLoad(env, cookie, mysql); }
                 catch (Exception ex)
                 {
-                    _debug($"OnPlayerLoaded callback error: {ex.Message}", true);
+                    _api.Readiness.Failed(session, this);
+                    _debug($"Applying preferences for {steamId} failed: {ex.Message}", true);
                 }
             });
-        }
-
-        TryRun(0);
+            return true;
+        });
     }
 
-    public Task LoadPlayerAsync(CCSPlayerController? player)
+    private void RestoreDisconnected(Envelope env, PlayerReadiness.Session session, string name)
     {
-        if (player == null || !player.IsValid || player.IsBot || player.IsHLTV) return Task.CompletedTask;
-
-        var slot = player.Slot;
-        var steamId = player.SteamID;
-        var playerName = player.PlayerName ?? "";
-
-        _debug($"LOAD-DEBUG: LoadPlayerAsync start — {playerName} slot {slot} steamId {steamId}", false);
-
-        foreach (var kv in _bySlot)
-        {
-            if (kv.Key != slot && kv.Value.SteamId == steamId)
-            {
-                if (_bySlot.TryRemove(kv.Key, out var moved))
-                {
-                    _bySlot[slot] = moved;
-                    _debug($"LOAD-DEBUG: moved envelope from slot {kv.Key} to slot {slot}, values: [{DumpValues(moved.Payload)}]", false);
-                }
-                break;
-            }
-        }
-
-        if (_bySlot.TryGetValue(slot, out var existing))
-        {
-            if (existing.SteamId != steamId)
-            {
-                _debug($"LOAD-DEBUG: slot {slot} had different player ({existing.SteamId}), removing", false);
-                _bySlot.TryRemove(slot, out _);
-            }
-            else if (!_opts.PrefsAPI_ReloadOnReconnect)
-            {
-                existing.PlayerName = playerName;
-                existing.GoneRetryUsed = false;
-                _debug($"LOAD-DEBUG: {playerName} already in memory, KEEPING EXISTING values: [{DumpValues(existing.Payload)}] (dirty={existing.HasBeenMutated || existing.LoadedFromStorage})", false);
-                return Task.CompletedTask;
-            }
-            else
-            {
-                _debug($"LOAD-DEBUG: {playerName} reconnected, ReloadOnReconnect=true, discarding old values: [{DumpValues(existing.Payload)}]", false);
-                _bySlot.TryRemove(slot, out _);
-            }
-        }
-
-        var env = new Envelope
-        {
-            SteamId = steamId,
-            PlayerName = playerName,
-            Date = DateTime.Now,
-            Payload = new T()
-        };
-
-        _debug($"LOAD-DEBUG: new envelope with defaults: [{DumpValues(env.Payload)}]", false);
-
-        bool cookiesActive = CookiesOn;
-        bool mysqlActive   = MySqlOn;
-
-        if (cookiesActive)
-        {
-            var cached = _cookies!.GetCached(steamId);
-            if (cached.HasValue)
-            {
-                CopyInto(cached.Value.payload, env.Payload);
-                env.Date = cached.Value.date;
-                env.CookiesDate = cached.Value.date;
-                env.CookiesApplied = true;
-                env.LoadedFromStorage = true;
-                _debug($"LOAD-DEBUG: cookies applied (date {cached.Value.date:yyyy-MM-dd HH:mm:ss}): [{DumpValues(env.Payload)}]", false);
-            }
-            else
-            {
-                _debug($"LOAD-DEBUG: no cookies row for {steamId}", false);
-            }
-        }
-
-        if (!mysqlActive)
-        {
-            env.StorageReady = true;
-            _debug($"LOAD-DEBUG: {playerName} storage READY ({(cookiesActive ? "cookies applied, mysql disabled" : "cookies disabled + mysql disabled — memory only")})", false);
-        }
-        else
-        {
-            LoadNotifier.RegisterPending(slot, steamId);
-            _debug($"LOAD-DEBUG: {playerName} storage NOT ready yet — waiting for MySQL stage (cookies {(cookiesActive ? "applied" : "disabled")})", false);
-        }
-
-        env.Baseline = Clone(env.Payload);
-        _bySlot[slot] = env;
-        _debug($"Player {playerName} (slot {slot}, {steamId}) ready", false);
-
-        if (mysqlActive)
-            _ = Task.Run(() => ApplyMySqlStage(slot, env, steamId, playerName));
-
-        return Task.CompletedTask;
+        _disconnected.Remove(session.SteamId);
+        env.Session = session;
+        env.PlayerName = name;
+        env.GoneRetryUsed = false;
+        _bySlot[session.Slot] = env;
+        _api.Readiness.Finished(session, this);
     }
 
-    private async Task ApplyMySqlStage(int slot, Envelope env, ulong steamId, string playerName)
+    private bool CookiesReady => _cookiesReady is { IsCompletedSuccessfully: true, Result: true };
+
+    private void FinishLoad(Envelope env, (string name, DateTime date, T payload)? cookie,
+                            (string name, DateTime date, T payload)? mysql)
     {
-        try
+        var payload = new T();
+        T? stored = cookie?.payload;
+        var date = cookie?.date ?? env.Date;
+        if (mysql is { } row && (cookie == null || row.date >= date))
         {
-            var row = await _mysql!.LoadAsync(steamId);
-            if (!row.HasValue)
-            {
-                _debug($"MySQL stage: no row / no connection for {playerName}, keeping current values", false);
-                return;
-            }
-
-            _debug($"MYSQL-DEBUG: row loaded for {playerName} (date {row.Value.date:yyyy-MM-dd HH:mm:ss}): [{DumpValues(row.Value.payload)}]", false);
-
-            lock (env.MergeGate)
-            {
-                if (!_bySlot.TryGetValue(slot, out var current))
-                {
-                    _debug($"MYSQL-DEBUG: slot {slot} has NO envelope anymore — discarding row", false);
-                    return;
-                }
-                if (!ReferenceEquals(current, env))
-                {
-                    _debug($"MYSQL-DEBUG: slot {slot} envelope was REPLACED — discarding row", false);
-                    return;
-                }
-                if (env.HasBeenMutated || _info.DiffersFromBaseline(env.Payload, env.Baseline))
-                {
-                    _debug($"MYSQL-DEBUG: {playerName} already changed values, keeping current: [{DumpValues(env.Payload)}]", false);
-                    return;
-                }
-                if (env.CookiesApplied && row.Value.date < env.CookiesDate)
-                {
-                    _debug($"MYSQL-DEBUG: row older than cookies ({row.Value.date:yyyy-MM-dd HH:mm:ss} < {env.CookiesDate:yyyy-MM-dd HH:mm:ss}) — keeping cookies values: [{DumpValues(env.Payload)}]", false);
-                    return;
-                }
-
-                _debug($"MYSQL-DEBUG: values BEFORE merge: [{DumpValues(env.Payload)}]", false);
-                CopyInto(row.Value.payload, env.Payload);
-                env.Date = row.Value.date;
-                env.LoadedFromStorage = true;
-                env.Baseline = Clone(env.Payload);
-                _debug($"MYSQL-DEBUG: values AFTER merge: [{DumpValues(env.Payload)}]", false);
-                _debug($"MySQL stage: {playerName} values applied (overrides sql/defaults)", false);
-            }
+            stored = row.payload;
+            date = row.date;
         }
-        catch (Exception ex)
+        if (stored != null)
         {
-            _debug($"MySQL stage error: {ex.Message}", true);
+            foreach (var property in _info.Props)
+                if (property.GetValue(stored) is { } value) property.SetValue(payload, value);
+            env.NeedsSave = Enabled;
         }
-        finally
-        {
-            env.StorageReady = true;
-            LoadNotifier.MarkReady(slot, steamId);
-            _debug($"LOAD-DEBUG: {playerName} storage READY — TryGetValue unlocked", false);
-        }
+        env.Date = date;
+        env.Payload = payload;
+        env.CookiesBaseline = env.MySqlBaseline = Clone(payload);
+        env.Ready = true;
+        if (DebugEnabled) _debug($"Player {env.PlayerName} ready in {TableName}: [{DumpValues(payload)}]", false);
+        _api.Readiness.Finished(env.Session, this);
     }
 
     private bool TryGetReadyEnvelope(int slot, out Envelope env)
     {
         if (_bySlot.TryGetValue(slot, out env!))
         {
-            if (env.StorageReady) return true;
-            _debug($"TryGetValue slot {slot} — storage not ready yet, telling player to wait", false);
-            LoadNotifier.ShowWaitMessage(FindPlayerBySlot(slot));
+            if (env.Ready) return true;
+            _api.Readiness.ShowWait(env.Session);
         }
         env = null!;
         return false;
@@ -449,8 +393,14 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
     public bool TryGetValue(CCSPlayerController player, out T data)
     {
-        if (player == null || !player.IsValid || player.IsBot || player.IsHLTV) { data = null!; return false; }
-        return TryGetValue(player.Slot, out data);
+        if (player is { IsValid: true, IsBot: false, IsHLTV: false } &&
+            _bySlot.TryGetValue(player.Slot, out var env) && env.SteamId == player.SteamID)
+        {
+            if (env.Ready) { data = env.Payload; return true; }
+            _api.Readiness.ShowWait(env.Session, player);
+        }
+        data = null!;
+        return false;
     }
 
     public bool TryGetValue(int slot, out T data)
@@ -462,30 +412,32 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
     public bool TryGetValue(CCSPlayerController player, Action<T> action)
     {
-        if (player == null || !player.IsValid || player.IsBot || player.IsHLTV) return false;
-        return TryGetValue(player.Slot, action);
+        if (!TryGetValue(player, out var data)) return false;
+        action(data);
+        return true;
     }
 
     public bool TryGetValue(int slot, Action<T> action)
     {
         if (!TryGetReadyEnvelope(slot, out var e)) return false;
         action(e.Payload);
-        MarkMutatedIfChanged(e);
         return true;
     }
 
     public bool TryGetValue(ulong steamId, out T data)
     {
-        var env = FindBySteamId(steamId, out var slot);
-        if (env == null) { data = null!; return false; }
-        return TryGetValue(slot, out data);
+        var env = FindBySteamId(steamId, out _);
+        if (env is { Ready: true }) { data = env.Payload; return true; }
+        if (env != null) _api.Readiness.ShowWait(env.Session);
+        data = null!;
+        return false;
     }
 
     public bool TryGetValue(ulong steamId, Action<T> action)
     {
-        var env = FindBySteamId(steamId, out var slot);
-        if (env == null) return false;
-        return TryGetValue(slot, action);
+        if (!TryGetValue(steamId, out var data)) return false;
+        action(data);
+        return true;
     }
 
     public void FetchPlayer(ulong steamId, Action<T?> callback)
@@ -495,11 +447,28 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
             try { callback(result); } catch (Exception ex) { _debug($"FetchPlayer callback error: {ex.Message}", true); }
         });
 
-        var env = FindBySteamId(steamId, out _);
-        if (env != null && env.StorageReady) { Deliver(env.Payload); return; }
-        if (!CookiesOn && !MySqlOn) { Deliver(null); return; }
+        var env = FindBySteamId(steamId, out var slot);
+        if (env is { Ready: true })
+        {
+            Server.NextFrame(() =>
+            {
+                if (_bySlot.TryGetValue(slot, out var active) && ReferenceEquals(active, env))
+                {
+                    try { callback(env.Payload); }
+                    catch (Exception ex) { _debug($"FetchPlayer callback error: {ex.Message}", true); }
+                }
+                else FetchPlayer(steamId, callback);
+            });
+            return;
+        }
+        if (_disconnected.TryGetValue(steamId, out var detached))
+        {
+            Deliver(Clone(detached.Payload));
+            return;
+        }
+        if (_closed || Enabled == Backend.None) { Deliver(null); return; }
 
-        _ = Task.Run(async () =>
+        _ = QueueRead(async () =>
         {
             T? result = null;
             try
@@ -508,28 +477,30 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
                 if (row != null)
                 {
                     result = row.Value.payload;
-                    _debug($"FetchPlayer: row for {steamId} (date {row.Value.date:yyyy-MM-dd HH:mm:ss})", false);
+                    if (DebugEnabled) _debug($"FetchPlayer: row for {steamId} (date {row.Value.date:yyyy-MM-dd HH:mm:ss})", false);
                 }
-                else _debug($"FetchPlayer: no stored data for {steamId}", false);
+                else if (DebugEnabled) _debug($"FetchPlayer: no stored data for {steamId}", false);
             }
             catch (Exception ex) { _debug($"FetchPlayer error: {ex.Message}", true); }
             Deliver(result);
+            return true;
         });
     }
 
     public void FetchPlayer<TResult>(ulong steamId, Action<List<PrefsSearchResult<TResult>>> callback, bool All_Plugins = false) where TResult : class, new()
     {
-        var targets = All_Plugins ? _allStores().ToList() : new List<IStoreLifecycle> { this };
+        var targets = All_Plugins ? _api.All : new IStoreLifecycle[] { this };
         var rProps = typeof(TResult).GetProperties(BindingFlags.Public | BindingFlags.Instance);
 
+        var queries = targets.Select(store => (store, result: store.GetRawAsync(steamId))).ToArray();
         _ = Task.Run(async () =>
         {
             var list = new List<PrefsSearchResult<TResult>>();
-            foreach (var store in targets)
+            foreach (var (store, result) in queries)
             {
                 try
                 {
-                    var row = await store.GetRawAsync(steamId);
+                    var row = await result;
                     if (row == null) continue;
 
                     list.Add(new PrefsSearchResult<TResult>
@@ -545,7 +516,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
                 catch (Exception ex) { _debug($"FetchPlayer<TResult> store '{store.PluginName}' error: {ex.Message}", true); }
             }
 
-            _debug($"FetchPlayer<TResult> {steamId} (All_Plugins={All_Plugins}) -> {list.Count} plugin row(s)", false);
+            if (DebugEnabled) _debug($"FetchPlayer<TResult> {steamId} (All_Plugins={All_Plugins}) -> {list.Count} plugin row(s)", false);
             CounterStrikeSharp.API.Server.NextFrame(() =>
             {
                 try { callback(list); } catch (Exception ex) { _debug($"FetchPlayer<TResult> callback error: {ex.Message}", true); }
@@ -556,12 +527,13 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     public async Task<(string name, DateTime date, Dictionary<string, object?> values)?> GetRawAsync(ulong steamId)
     {
         var env = FindBySteamId(steamId, out _);
-        if (env != null && env.StorageReady)
-            return (env.PlayerName, env.Date, ToDict(Clone(env.Payload)));
+        if (env is { Ready: true } || _disconnected.TryGetValue(steamId, out env))
+            return (env.PlayerName, env.Date, ToDict(env.Payload));
 
+        if (_closed) return null;
         try
         {
-            var row = await LoadNewestStoredAsync(steamId);
+            var row = await QueueRead(() => LoadNewestStoredAsync(steamId));
             if (row == null) return null;
             return (row.Value.name, row.Value.date, ToDict(row.Value.payload));
         }
@@ -576,7 +548,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
         if (!byName && prop == null)
         {
-            _debug($"SearchByField: unknown field '{fieldName}' (valid: {PrefsTypeInfo.NameColumn}, {string.Join(", ", _info.Props.Select(p => p.Name))})", false);
+            if (DebugEnabled) _debug($"SearchByField: unknown field '{fieldName}' (valid: {PrefsTypeInfo.NameColumn}, {string.Join(", ", _info.Props.Select(p => p.Name))})", false);
             return empty;
         }
 
@@ -588,7 +560,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         }
         catch
         {
-            _debug($"SearchByField: value '{value}' cannot convert to {(byName ? "string" : prop!.PropertyType.Name)}", false);
+            if (DebugEnabled) _debug($"SearchByField: value '{value}' cannot convert to {(byName ? "string" : prop!.PropertyType.Name)}", false);
             return empty;
         }
 
@@ -603,7 +575,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
         try
         {
-            if (CookiesOn)
+            if (CookiesOn && CookiesReady)
             {
                 foreach (var (steamId, name, date, payload) in _cookies!.SearchCached(Matches))
                     if (!merged.TryGetValue(steamId, out var ex) || date > ex.date)
@@ -622,16 +594,18 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
                         merged[steamId] = (name, date, payload);
             }
 
-            foreach (var kv in _bySlot)
+            await OnGameThread(() =>
             {
-                var env = kv.Value;
-                if (!env.StorageReady) continue;
-
-                if (Matches(env.Payload, env.PlayerName))
-                    merged[env.SteamId] = (env.PlayerName, env.Date, Clone(env.Payload));
-                else
-                    merged.Remove(env.SteamId);
-            }
+                foreach (var env in _disconnected.Values.Concat(_bySlot.Values))
+                {
+                    if (!env.Ready) continue;
+                    if (Matches(env.Payload, env.PlayerName))
+                        merged[env.SteamId] = (env.PlayerName, env.Date, Clone(env.Payload));
+                    else
+                        merged.Remove(env.SteamId);
+                }
+                return true;
+            });
         }
         catch (Exception ex) { _debug($"SearchByField error: {ex.Message}", true); }
 
@@ -640,9 +614,10 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
     public void SearchByField(string fieldName, object value, Action<List<PrefsSearchResult<T>>> callback)
     {
+        var query = SearchRows(fieldName, value);
         _ = Task.Run(async () =>
         {
-            var rows = await SearchCoreAsync(fieldName, value);
+            var rows = await query;
             var list = rows.Select(r => new PrefsSearchResult<T>
             {
                 PlayerSteamID = r.steamId,
@@ -652,7 +627,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
                 Data          = r.payload,
             }).ToList();
 
-            _debug($"SearchByField '{fieldName}' = '{value}' -> {list.Count} match(es)", false);
+            if (DebugEnabled) _debug($"SearchByField '{fieldName}' = '{value}' -> {list.Count} match(es)", false);
             CounterStrikeSharp.API.Server.NextFrame(() =>
             {
                 try { callback(list); } catch (Exception ex) { _debug($"SearchByField callback error: {ex.Message}", true); }
@@ -662,17 +637,18 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
     public void SearchByField<TResult>(string fieldName, object value, Action<List<PrefsSearchResult<TResult>>> callback, bool All_Plugins = false) where TResult : class, new()
     {
-        var targets = All_Plugins ? _allStores().ToList() : new List<IStoreLifecycle> { this };
+        var targets = All_Plugins ? _api.All : new IStoreLifecycle[] { this };
         var rProps = typeof(TResult).GetProperties(BindingFlags.Public | BindingFlags.Instance);
 
+        var queries = targets.Select(store => (store, result: store.SearchRawAsync(fieldName, value))).ToArray();
         _ = Task.Run(async () =>
         {
             var list = new List<PrefsSearchResult<TResult>>();
-            foreach (var store in targets)
+            foreach (var (store, result) in queries)
             {
                 try
                 {
-                    var rows = await store.SearchRawAsync(fieldName, value);
+                    var rows = await result;
                     foreach (var (steamId, name, date, values) in rows)
                         list.Add(new PrefsSearchResult<TResult>
                         {
@@ -687,7 +663,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
                 catch (Exception ex) { _debug($"SearchByField<TResult> store '{store.PluginName}' error: {ex.Message}", true); }
             }
 
-            _debug($"SearchByField<TResult> '{fieldName}' = '{value}' (All_Plugins={All_Plugins}) -> {list.Count} match(es)", false);
+            if (DebugEnabled) _debug($"SearchByField<TResult> '{fieldName}' = '{value}' (All_Plugins={All_Plugins}) -> {list.Count} match(es)", false);
             CounterStrikeSharp.API.Server.NextFrame(() =>
             {
                 try { callback(list); } catch (Exception ex) { _debug($"SearchByField<TResult> callback error: {ex.Message}", true); }
@@ -697,62 +673,82 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
     public async Task<List<(ulong steamId, string name, DateTime date, Dictionary<string, object?> values)>> SearchRawAsync(string column, object value)
     {
-        var rows = await SearchCoreAsync(column, value);
+        var rows = await SearchRows(column, value);
         return rows.Select(r => (r.steamId, r.name, r.date, ToDict(r.payload))).ToList();
     }
 
+    private Task<List<(ulong steamId, string name, DateTime date, T payload)>> SearchRows(string field, object value) =>
+        _closed ? Task.FromResult(new List<(ulong, string, DateTime, T)>())
+                : QueueRead(() => SearchCoreAsync(field, value));
+
     public void ModifyAndSave(ulong steamId, Action<T> modify, Action<bool>? done = null)
     {
-        var envOnline = FindBySteamId(steamId, out var onlineSlot);
-        if (envOnline != null && envOnline.StorageReady)
+        if (_closed) { DeliverDone(done, false); return; }
+        var online = FindBySteamId(steamId, out var slot);
+        if (online != null)
         {
-            CounterStrikeSharp.API.Server.NextFrame(() =>
+            Server.NextFrame(() =>
             {
+                if (_closed || !_bySlot.TryGetValue(slot, out var active) ||
+                    !ReferenceEquals(active, online) || !active.Ready)
+                {
+                    DeliverDone(done, false);
+                    return;
+                }
                 try
                 {
-                    modify(envOnline.Payload);
-                    MarkMutatedIfChanged(envOnline);
-                    ForceSaveSlot(onlineSlot);
-                    _debug($"ModifyAndSave: {steamId} is ONLINE — modified live values and force-saved", false);
-                    DeliverDone(done, true);
+                    modify(active.Payload);
+                    ForceSaveSlot(slot, done);
                 }
                 catch (Exception ex)
                 {
-                    _debug($"ModifyAndSave online-modify error: {ex.Message}", true);
+                    _debug($"ModifyAndSave online error: {ex.Message}", true);
                     DeliverDone(done, false);
                 }
             });
             return;
         }
 
-        if (!CookiesOn && !MySqlOn)
+        var targets = Enabled;
+        if (targets == Backend.None) { DeliverDone(done, false); return; }
+
+        if (_disconnected.TryGetValue(steamId, out var detached))
         {
-            _debug($"ModifyAndSave: no storage enabled — nothing to modify for {steamId}", true);
-            DeliverDone(done, false);
+            try
+            {
+                var payload = Clone(detached.Payload);
+                modify(payload);
+                detached.Payload = payload;
+                Save([Capture(detached, targets)]);
+                _ = ConfirmSave(detached, done);
+            }
+            catch (Exception ex)
+            {
+                _debug($"ModifyAndSave offline error: {ex.Message}", true);
+                DeliverDone(done, false);
+            }
             return;
         }
 
-        _ = Task.Run(async () =>
+        _ = Queue(async () =>
         {
-            bool ok = false;
+            var ok = false;
             try
             {
+                if (CookiesOn && !CookiesReady) return false;
                 var row = await LoadNewestStoredAsync(steamId);
-                T payload = row?.payload ?? new T();
-                string name = row?.name ?? "";
-                if (row == null) _debug($"ModifyAndSave: no existing row for {steamId} — starting from defaults", false);
-
-                modify(payload);
-
-                var now = DateTime.Now;
-                bool cookieOk = !CookiesOn || await _cookies!.SaveAsync(steamId, name, now, payload);
-                bool mysqlOk  = !MySqlOn  || await _mysql!.SaveAsync  (steamId, name, now, payload, fast: true);
-
-                ok = (CookiesOn && cookieOk) || (MySqlOn && mysqlOk);
-                _debug($"ModifyAndSave: {steamId} OFFLINE row modified and saved (cookies={cookieOk}, mysql={mysqlOk})", false);
+                var payload = row?.payload ?? new T();
+                var write = await OnGameThread(() =>
+                {
+                    if (_closed || FindBySteamId(steamId, out _) != null) return null;
+                    modify(payload);
+                    return new Write(steamId, row?.name ?? "", DateTime.Now, Clone(payload), targets, null);
+                });
+                if (write != null) ok = await WriteRows([write]) == targets;
             }
-            catch (Exception ex) { _debug($"ModifyAndSave error: {ex.Message}", true); }
-            DeliverDone(done, ok);
+            catch (Exception ex) { _debug($"ModifyAndSave offline error: {ex.Message}", true); }
+            finally { DeliverDone(done, ok); }
+            return ok;
         });
     }
 
@@ -766,7 +762,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     {
         if (All_Plugins)
         {
-            _debug($"ForceSave slot {slot} (All_Plugins = true)", false);
+            if (DebugEnabled) _debug($"ForceSave slot {slot} (All_Plugins = true)", false);
             RunOnAllStores((store, cb) => store.ForceSaveSlot(slot, cb), done);
         }
         else ForceSaveSlot(slot, done);
@@ -777,7 +773,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         var env = FindBySteamId(steamId, out var slot);
         if (env == null)
         {
-            _debug($"ForceSave steamId {steamId} — not in memory, nothing to save", false);
+            if (DebugEnabled) _debug($"ForceSave steamId {steamId} — not in memory, nothing to save", false);
             DeliverDone(done, false);
             return;
         }
@@ -786,32 +782,43 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
     public void ForceSaveSlot(int slot, Action<bool>? done = null)
     {
-        if (!_bySlot.TryGetValue(slot, out var e)) { DeliverDone(done, false); return; }
-        if (!IsDirty(e)) { DeliverDone(done, true); return; }
-
-        e.Date = DateTime.Now;
-        RefreshName(e, slot);
-        _debug($"ForceSave slot {slot}", false);
-
-        bool saveCookie = CookiesOn;
-        bool saveMySql  = MySqlOn;
-        var steamId = e.SteamId;
-        var name = e.PlayerName;
-        var date = e.Date;
-        var snapshot = Clone(e.Payload);
-
-        _ = Task.Run(async () =>
+        if (!_bySlot.TryGetValue(slot, out var env) || !env.Ready) { DeliverDone(done, false); return; }
+        var targets = Dirty(env, Enabled);
+        if (targets == Backend.None)
         {
-            bool ok = false;
-            try
-            {
-                ok = await PersistSnapshotAsync(saveCookie, saveMySql, steamId, name, date, snapshot);
-                if (ok) MarkClean(e, snapshot);
-                else _debug($"ForceSave slot {slot} failed — keeping values in memory, will retry on next save", true);
-            }
-            catch (Exception ex) { _debug($"ForceSave error: {ex.Message}", true); }
-            DeliverDone(done, ok);
-        });
+            _ = ConfirmSave(env, done);
+            return;
+        }
+        try
+        {
+            var player = Utilities.GetPlayerFromSlot(slot);
+            if (player is { IsValid: true } && player.SteamID == env.SteamId)
+                env.PlayerName = player.PlayerName ?? env.PlayerName;
+        }
+        catch (Exception ex)
+        {
+            if (DebugEnabled) _debug($"Could not refresh name for slot {slot}: {ex.Message}", false);
+        }
+        Save([Capture(env, targets)]);
+        _ = ConfirmSave(env, done);
+    }
+
+    private async Task ConfirmSave(Envelope env, Action<bool>? done)
+    {
+        if (done == null) return;
+        var cookies = env.CookiesReceipt;
+        var mysql = env.MySqlReceipt;
+        try
+        {
+            var cookieOk = cookies == null || ((await cookies.ConfigureAwait(false)) & Backend.Cookies) != 0;
+            var mysqlOk = mysql == null || ((await mysql.ConfigureAwait(false)) & Backend.MySql) != 0;
+            DeliverDone(done, cookieOk && mysqlOk);
+        }
+        catch (Exception ex)
+        {
+            _debug($"ForceSave failed: {ex.Message}", true);
+            DeliverDone(done, false);
+        }
     }
 
     public void DropPlayer(CCSPlayerController player, Action<bool>? done = null, bool All_Plugins = false)
@@ -824,7 +831,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     {
         if (All_Plugins)
         {
-            _debug($"DropPlayer slot {slot} (All_Plugins = true)", false);
+            if (DebugEnabled) _debug($"DropPlayer slot {slot} (All_Plugins = true)", false);
             RunOnAllStores((store, cb) => store.DropSlot(slot, cb), done);
         }
         else DropSlot(slot, done);
@@ -834,7 +841,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     {
         if (All_Plugins)
         {
-            _debug($"DropPlayer steamId {steamId} (All_Plugins = true)", false);
+            if (DebugEnabled) _debug($"DropPlayer steamId {steamId} (All_Plugins = true)", false);
             RunOnAllStores((store, cb) => store.DropSteam(steamId, cb), done);
         }
         else DropSteam(steamId, done);
@@ -842,270 +849,267 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
     public void DropSteam(ulong steamId, Action<bool>? done = null)
     {
-        var env = FindBySteamId(steamId, out var slot);
-        if (env != null) { DropSlot(slot, done); return; }
-
-        if (!CookiesOn && !MySqlOn)
-        {
-            _debug($"DropPlayer steamId {steamId} — offline and no storage enabled, nothing to wipe", false);
-            DeliverDone(done, false);
-            return;
-        }
-
-        _debug($"DropPlayer steamId {steamId} — OFFLINE, deleting from storage (table '{TableName}')", false);
-        _ = Task.Run(async () =>
-        {
-            bool ok = true;
-            try { ok = await DeleteFromBackendsAsync(steamId); }
-            catch (Exception ex) { ok = false; _debug($"DropPlayer offline delete error: {ex.Message}", true); }
-            DeliverDone(done, ok);
-        });
+        if (FindBySteamId(steamId, out var slot) != null) { DropSlot(slot, done); return; }
+        var existed = _disconnected.Remove(steamId);
+        QueueDelete(steamId, existed, done);
     }
 
     public void DropSlot(int slot, Action<bool>? done = null)
     {
-        if (!_bySlot.TryRemove(slot, out var env)) { DeliverDone(done, false); return; }
-
-        var steamId = env.SteamId;
-        var playerName = env.PlayerName;
-        _debug($"DropPlayer slot {slot} (steamId {steamId}) — wiping from memory + storage (table '{TableName}')", false);
-
-        if (CookiesOn || MySqlOn)
+        if (!_bySlot.TryGetValue(slot, out var env))
         {
-            _ = Task.Run(async () =>
+            DeliverDone(done, false);
+            return;
+        }
+        if (CookiesOn && _cookiesReady is { IsCompleted: true } && !CookiesReady)
+        {
+            DeliverDone(done, false);
+            return;
+        }
+
+        _bySlot.Remove(slot);
+        _disconnected.Remove(env.SteamId);
+        if (!_opts.PrefsAPI_LoadDefaultAfterDrop)
+        {
+            _api.Readiness.Failed(env.Session, this);
+            QueueDelete(env.SteamId, true, done);
+            return;
+        }
+
+        var fresh = new Envelope { Session = env.Session, PlayerName = env.PlayerName, Date = DateTime.Now };
+        _bySlot.Add(slot, fresh);
+        if (env.Ready || Enabled == Backend.None)
+        {
+            QueueDelete(env.SteamId, true, done);
+            FinishLoad(fresh, null, null);
+            return;
+        }
+
+        // A load may have failed. Only expose writable defaults once the row
+        // has actually been deleted, otherwise a later save could replace it.
+        QueueDelete(env.SteamId, true, done, ok =>
+        {
+            if (!_api.Readiness.IsCurrent(fresh.Session) || !_bySlot.TryGetValue(slot, out var current)
+                || !ReferenceEquals(current, fresh)) return;
+            if (ok) FinishLoad(fresh, null, null);
+            else _api.Readiness.Failed(fresh.Session, this);
+        });
+    }
+
+    private void QueueDelete(ulong steamId, bool existed, Action<bool>? done, Action<bool>? apply = null)
+    {
+        if (_closed || Enabled == Backend.None) { DeliverDone(done, !_closed && existed); return; }
+        _ = Queue(async () =>
+        {
+            bool ok = false;
+            try { ok = await DeleteFromBackendsAsync(steamId); }
+            catch (Exception ex) { _debug($"DropPlayer error: {ex.Message}", true); }
+            if (apply == null) DeliverDone(done, ok);
+            else Server.NextWorldUpdate(() =>
             {
-                bool ok = true;
-                try { ok = await DeleteFromBackendsAsync(steamId); }
-                catch (Exception ex) { ok = false; _debug($"DropPlayer delete error: {ex.Message}", true); }
+                apply(ok);
                 DeliverDone(done, ok);
             });
-        }
-        else DeliverDone(done, true);
-
-        if (_opts.PrefsAPI_LoadDefaultAfterDrop)
-        {
-            var fresh = new Envelope
-            {
-                SteamId = steamId,
-                PlayerName = playerName,
-                Date = DateTime.Now,
-                Payload = new T()
-            };
-            fresh.Baseline = Clone(fresh.Payload);
-            fresh.StorageReady = true;
-            _bySlot.TryAdd(slot, fresh);
-            _debug($"DropPlayer slot {slot} — reloaded with defaults", false);
-        }
+            return ok;
+        });
     }
 
-    public async Task OnPlayerDisconnectAsync(int slot)
+    private sealed record Write(ulong SteamId, string Name, DateTime Date, T Payload,
+                                Backend Targets, Envelope? Owner);
+
+    private Write Capture(Envelope env, Backend targets)
     {
-        if (!_bySlot.TryGetValue(slot, out var env)) return;
+        env.Date = DateTime.Now;
+        return new Write(env.SteamId, env.PlayerName, env.Date, Clone(env.Payload), targets, env);
+    }
 
-        bool saveCookie = _opts.PrefsAPI_CookiesEnable == PrefsAPI_SaveMode.OnPlayerDisconnect && _cookies != null;
-        bool saveMySql  = _opts.PrefsAPI_MySqlEnable   == PrefsAPI_SaveMode.OnPlayerDisconnect && _mysql != null;
-
-        if ((saveCookie || saveMySql) && IsDirty(env))
+    private async Task<Backend> WriteRows(IReadOnlyList<Write> writes)
+    {
+        var committed = Backend.None;
+        foreach (var backend in new[] { Backend.Cookies, Backend.MySql })
         {
-            env.Date = DateTime.Now;
-            RefreshName(env, slot);
-            var snapshot = Clone(env.Payload);
-            _debug($"Player {env.PlayerName} (slot {slot}) disconnected — saving (mode 1)", false);
+            var rows = writes.Where(row => (row.Targets & backend) != 0)
+                .Select(row =>
+                {
+                    var copy = Clone(row.Payload);
+                    _info.FillNullStrings(copy);
+                    return (row.SteamId, row.Name, row.Date, copy);
+                }).ToList();
+            if (rows.Count == 0) continue;
             try
             {
-                if (await PersistSnapshotAsync(saveCookie, saveMySql, env.SteamId, env.PlayerName, env.Date, snapshot))
-                    MarkClean(env, snapshot);
-                else
-                    _debug($"Disconnect save failed — keeping {env.PlayerName} values in memory, will retry on next save", true);
+                bool ok = backend == Backend.Cookies
+                    ? CookiesReady && _cookies!.SaveMany(rows)
+                    : _mysql != null && await _mysql.SaveManyAsync(rows);
+                if (ok) committed |= backend;
             }
-            catch (Exception ex) { _debug($"OnPlayerDisconnect save error: {ex.Message}", true); }
+            catch (Exception ex) { _debug($"{backend} save failed: {ex.Message}", true); }
         }
-        else
+        return committed;
+    }
+
+    private void Save(List<Write> writes, bool cleanup = false)
+    {
+        foreach (var row in writes)
         {
-            _debug($"Player (slot {slot}) disconnected — no changes to save", false);
+            var env = row.Owner!;
+            env.Writes++;
+            // Until receipt, treat this snapshot as the latest queued value. A newer
+            // mutation back to an older value must still enqueue a corrective write.
+            if ((row.Targets & Backend.Cookies) != 0) env.CookiesBaseline = row.Payload;
+            if ((row.Targets & Backend.MySql) != 0) env.MySqlBaseline = row.Payload;
+            env.NeedsSave &= ~row.Targets;
         }
-
-        bool mapEndPending =
-            (_opts.PrefsAPI_CookiesEnable == PrefsAPI_SaveMode.OnMapEnd ||
-             _opts.PrefsAPI_MySqlEnable   == PrefsAPI_SaveMode.OnMapEnd) && IsDirty(env);
-
-        if (!mapEndPending)
+        var receipt = Queue(async () =>
         {
-            var goneSteamId = env.SteamId;
-            _bySlot.TryRemove(slot, out _);
-            _cookies?.EvictCached(goneSteamId);
+            var committed = await WriteRows(writes);
+            if (writes.Count != 0)
+                Server.NextWorldUpdate(() =>
+                {
+                    if (_closed) return;
+                    foreach (var row in writes)
+                    {
+                        var env = row.Owner!;
+                        env.Writes--;
+                        var failed = row.Targets & ~committed;
+                        if ((row.Targets & Backend.Cookies) != 0 && ReferenceEquals(env.CookiesBaseline, row.Payload))
+                        {
+                            env.CookiesReceipt = null;
+                            env.NeedsSave |= failed & Backend.Cookies;
+                        }
+                        if ((row.Targets & Backend.MySql) != 0 && ReferenceEquals(env.MySqlBaseline, row.Payload))
+                        {
+                            env.MySqlReceipt = null;
+                            env.NeedsSave |= failed & Backend.MySql;
+                        }
+                        ForgetCleanDisconnected(env);
+                    }
+                });
+
+            if (cleanup)
+            {
+                if (CookiesOn && CookiesReady)
+                    _cookies!.RemoveOld(_opts.PrefsAPI_CookiesAutoRemoveInactivePlayersOlderThanDays);
+                if (MySqlOn && _mysql != null)
+                    await _mysql.DeleteOldAsync(_opts.PrefsAPI_MySqlAutoRemoveInactivePlayersOlderThanDays);
+            }
+            return committed;
+        });
+        foreach (var row in writes)
+        {
+            if ((row.Targets & Backend.Cookies) != 0) row.Owner!.CookiesReceipt = receipt;
+            if ((row.Targets & Backend.MySql) != 0) row.Owner!.MySqlReceipt = receipt;
         }
     }
 
-    public Task OnMapEndAsync()
+    private void ForgetCleanDisconnected(Envelope env)
     {
-        try
-        {
-            bool saveCookie  = _opts.PrefsAPI_CookiesEnable == PrefsAPI_SaveMode.OnMapEnd && _cookies != null;
-            bool saveMySql   = _opts.PrefsAPI_MySqlEnable   == PrefsAPI_SaveMode.OnMapEnd && _mysql != null;
-            bool cleanCookie = CookiesOn;
-            bool cleanMySql  = MySqlOn;
-
-            var now = DateTime.Now;
-            var toSave = new List<(Envelope env, T snapshot)>();
-
-            foreach (var kv in _bySlot)
-            {
-                var env = kv.Value;
-                bool stillConnected = FindPlayerBySlot(kv.Key) != null;
-
-                if ((saveCookie || saveMySql) && IsDirty(env))
-                {
-                    if (!stillConnected && env.GoneRetryUsed)
-                    {
-                        _debug($"Map end — dropping gone player {env.PlayerName} ({env.SteamId}) after 1 retry, still unsaved", true);
-                        _bySlot.TryRemove(kv.Key, out _);
-                        continue;
-                    }
-
-                    env.Date = now;
-                    toSave.Add((env, Clone(env.Payload)));
-
-                    if (!stillConnected)
-                        env.GoneRetryUsed = true;
-                }
-                else
-                {
-                    _bySlot.TryRemove(kv.Key, out _);
-                }
-            }
-
-            _debug($"Map ended — {toSave.Count} changed, saving (mode 2)", false);
-
-            if (toSave.Count == 0 && !cleanCookie && !cleanMySql)
-                return Task.CompletedTask;
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    bool cookieAllOk = true;
-                    if (saveCookie && toSave.Count > 0)
-                        cookieAllOk = await _cookies!.SaveManyAsync(toSave.Select(x => (x.env.SteamId, x.env.PlayerName, now, x.snapshot)).ToList());
-
-                    bool mysqlAllOk = true;
-                    if (saveMySql && toSave.Count > 0)
-                        mysqlAllOk = await _mysql!.SaveManyAsync(toSave.Select(x => (x.env.SteamId, x.env.PlayerName, now, x.snapshot)).ToList());
-
-                    if ((!saveCookie || cookieAllOk) && (!saveMySql || mysqlAllOk))
-                    {
-                        foreach (var (env, snapshot) in toSave)
-                            MarkCleanIfUnchanged(env, snapshot);
-                    }
-                    else
-                    {
-                        _debug($"Map end save failed — connected players kept; gone players drop after their 1 retry", true);
-                    }
-
-                    if (cleanCookie) await _cookies!.RemoveOldAsync(_opts.PrefsAPI_CookiesAutoRemoveInactivePlayersOlderThanDays);
-                    if (cleanMySql)  await _mysql!.DeleteOldAsync  (_opts.PrefsAPI_MySqlAutoRemoveInactivePlayersOlderThanDays);
-                }
-                catch (Exception ex) { _debug($"OnMapEnd save error: {ex.Message}", true); }
-            });
-        }
-        catch (Exception ex) { _debug($"OnMapEnd error: {ex.Message}", true); }
-
-        return Task.CompletedTask;
-    }
-    private void MarkCleanIfUnchanged(Envelope env, T savedSnapshot)
-    {
-        lock (env.MergeGate)
-        {
-            if (_info.DiffersFromBaseline(env.Payload, savedSnapshot))
-            {
-                return;
-            }
-            MarkClean(env, savedSnapshot);
-        }
+        if (env.Writes != 0 || !_disconnected.TryGetValue(env.SteamId, out var current) ||
+            !ReferenceEquals(current, env) || Dirty(env, Enabled) != Backend.None) return;
+        _disconnected.Remove(env.SteamId);
     }
 
-    private List<(ulong steamId, string name, DateTime date, T snapshot)> CollectDirtyAndClear()
+    public void OnPlayerDisconnect(int slot, string? name)
     {
-        var now = DateTime.Now;
-        var dirty = new List<(ulong, string, DateTime, T)>();
-        foreach (var kv in _bySlot)
+        if (!_bySlot.Remove(slot, out var env) || !env.Ready) return;
+        if (!string.IsNullOrEmpty(name)) env.PlayerName = name;
+        _disconnected[env.SteamId] = env;
+        var targets = Dirty(env, SaveMode(PrefsAPI_SaveMode.OnPlayerDisconnect));
+        if (targets != Backend.None) Save([Capture(env, targets)]);
+        ForgetCleanDisconnected(env);
+    }
+
+    public void OnMapEnd(Func<int, ulong, bool> isConnected)
+    {
+        var mode = SaveMode(PrefsAPI_SaveMode.OnMapEnd);
+        var writes = new List<Write>();
+        foreach (var (slot, env) in _bySlot.ToArray())
         {
-            if (!IsDirty(kv.Value)) continue;
-            kv.Value.Date = now;
-            dirty.Add((kv.Value.SteamId, kv.Value.PlayerName, now, Clone(kv.Value.Payload)));
+            var dirty = Dirty(env, Enabled);
+            if (dirty == Backend.None && env.Writes == 0)
+            {
+                _bySlot.Remove(slot);
+                continue;
+            }
+            if (!isConnected(slot, env.SteamId))
+            {
+                _bySlot.Remove(slot);
+                _disconnected[env.SteamId] = env;
+                continue;
+            }
+
+            var targets = dirty & mode;
+            if (targets != Backend.None) writes.Add(Capture(env, targets));
         }
+
+        foreach (var (steamId, env) in _disconnected.ToArray())
+        {
+            var targets = Dirty(env, Enabled);
+            if (targets == Backend.None) continue;
+            if (env.GoneRetryUsed)
+            {
+                _disconnected.Remove(steamId);
+                _debug($"Map end: unsaved preferences for {steamId} exhausted retry", true);
+                continue;
+            }
+            env.GoneRetryUsed = true;
+            writes.Add(Capture(env, targets));
+        }
+        if (Enabled != Backend.None) Save(writes, cleanup: true);
+    }
+
+    private List<Write> CollectAndClear()
+    {
+        var writes = new List<Write>();
+        // A reconnect may still have a loading envelope in the slot while its
+        // previous connection owns unsaved data.
+        var active = _bySlot.Values.Where(env => env.Ready);
+        foreach (var env in active.Concat(_disconnected.Values).DistinctBy(env => env.SteamId))
+        {
+            var targets = Dirty(env, Enabled);
+            if (env.Writes != 0) targets |= Enabled;
+            if (targets != Backend.None) writes.Add(Capture(env, targets));
+        }
+        _disconnected.Clear();
         _bySlot.Clear();
-        return dirty;
-    }
-
-    public void ForceSaveAndClear()
-    {
-        bool saveCookie = CookiesOn;
-        bool saveMySql  = MySqlOn;
-        var dirty = CollectDirtyAndClear();
-
-        if (dirty.Count > 0 && (saveCookie || saveMySql))
-        {
-            _debug($"ForceSaveAndClear — saving {dirty.Count} player(s)", false);
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    if (saveCookie) await _cookies!.SaveManyAsync(dirty);
-                    if (saveMySql)  await _mysql!.SaveManyAsync(dirty);
-                }
-                catch (Exception ex) { _debug($"ForceSaveAndClear error: {ex.Message}", true); }
-            });
-        }
-        else _debug("ForceSaveAndClear — nothing to save, memory cleared", false);
+        return writes;
     }
 
     public void Refresh()
     {
-        _debug("Refresh — saving + reloading all players", false);
-        ForceSaveAndClear();
-
-        try
-        {
-            foreach (var p in CounterStrikeSharp.API.Utilities.GetPlayers())
-            {
-                if (p == null || !p.IsValid || p.IsBot || p.IsHLTV) continue;
-                _ = LoadPlayerAsync(p);
-            }
-        }
-        catch (Exception ex) { _debug($"Refresh reload error: {ex.Message}", true); }
+        if (_closed) return;
+        var writes = CollectAndClear();
+        foreach (var row in writes) _disconnected[row.SteamId] = row.Owner!;
+        if (CookiesOn && _cookiesReady is { IsCompleted: true } && !CookiesReady)
+            _cookiesReady = Queue(() => Task.FromResult(_cookies!.Initialize()));
+        if (writes.Count != 0) Save(writes);
+        foreach (var player in Utilities.GetPlayers())
+            if (player is { IsValid: true, IsBot: false, IsHLTV: false })
+                LoadPlayer(player.Slot, player.SteamID, player.PlayerName ?? "", reload: true);
     }
 
-    public void Unload()
+    public void Unload() => _api.Remove(this);
+
+    public Task Close()
     {
-        bool saveCookie = CookiesOn;
-        bool saveMySql  = MySqlOn;
-        var dirty = CollectDirtyAndClear();
-
-        _debug($"Unload '{TableName}' — {(dirty.Count > 0 ? $"saving {dirty.Count} player(s)" : "nothing to save")}", true);
-
-        var cookies = _cookies;
-        var mysql   = _mysql;
-
-        _ = Task.Run(async () =>
+        if (_closed) return _tail;
+        _closed = true;
+        _closing.Cancel();
+        var writes = CollectAndClear();
+        return Queue(async () =>
         {
             try
             {
-                if (dirty.Count > 0 && (saveCookie || saveMySql))
-                {
-                    try
-                    {
-                        if (saveCookie && cookies != null) await cookies.SaveManyAsync(dirty);
-                        if (saveMySql  && mysql   != null) await mysql.SaveManyAsync(dirty);
-                    }
-                    catch (Exception ex) { _debug($"Unload save error: {ex.Message}", true); }
-                }
+                var committed = await WriteRows(writes);
+                if (writes.Any(row => (row.Targets & ~committed) != 0))
+                    _debug($"Unload '{TableName}': some preferences could not be saved", true);
             }
             finally
             {
-                if (cookies != null) { try { cookies.Dispose(); } catch { } }
-                if (mysql   != null) { try { mysql.Dispose(); } catch { } }
+                try { _cookies?.Dispose(); }
+                finally { _mysql?.Dispose(); }
             }
+            return true;
         });
     }
 }

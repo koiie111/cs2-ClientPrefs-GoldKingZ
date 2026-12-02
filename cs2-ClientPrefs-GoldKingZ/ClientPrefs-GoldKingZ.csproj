@@ -18,8 +18,8 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="CounterStrikeSharp.API" Version="*" />
-        <PackageReference Include="MySqlConnector" Version="*" />
+        <PackageReference Include="CounterStrikeSharp.API" Version="1.0.381" />
+        <PackageReference Include="MySqlConnector" Version="3.0.0" />
         <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.0" />
         <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.8" />
     </ItemGroup>
