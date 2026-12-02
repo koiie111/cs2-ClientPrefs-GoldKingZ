@@ -12,6 +12,7 @@ internal sealed class MySqlBackend<T> where T : class, new()
     private readonly Action<string, bool> _debug;
     private readonly SemaphoreSlim _ensureGate = new(1, 1);
     private readonly HashSet<string> _ensuredServers = new();
+    private readonly int _endpointCount;
     private MySqlManager? _manager;
     private volatile bool _disposed;
 
@@ -20,6 +21,7 @@ internal sealed class MySqlBackend<T> where T : class, new()
         _tableName = tableName;
         _opts = opts;
         _debug = debug;
+        _endpointCount = opts.PrefsAPI_MySqlConfig.EffectiveServers.Count;
         _manager = MySqlManager.Acquire(opts);
     }
 
@@ -102,11 +104,12 @@ internal sealed class MySqlBackend<T> where T : class, new()
                     $"{PrefsTypeInfo.NameColumn} VARCHAR(255) NOT NULL DEFAULT ''",
                     $"{PrefsTypeInfo.PkColumn} BIGINT UNSIGNED PRIMARY KEY",
                     $"{PrefsTypeInfo.DateColumn} DATETIME NOT NULL",
+                    $"{PrefsTypeInfo.SeenColumn} DATETIME NULL",
                 };
                 cols.AddRange(_info.Props.Select(p => $"{p.Name} {SqlType(p)}"));
 
                 await using var cmd = new MySqlCommand(
-                    $"CREATE TABLE {_tableName} ({string.Join(", ", cols)})", conn);
+                    $"CREATE TABLE IF NOT EXISTS {_tableName} ({string.Join(", ", cols)})", conn);
                 await cmd.ExecuteNonQueryAsync();
                 _debug($"MySQL [{serverKey}]: table '{_tableName}' created", false);
             }
@@ -149,7 +152,8 @@ internal sealed class MySqlBackend<T> where T : class, new()
         bool IsReserved(string col) =>
             col.Equals(PrefsTypeInfo.NameColumn, StringComparison.OrdinalIgnoreCase) ||
             col.Equals(PrefsTypeInfo.PkColumn,   StringComparison.OrdinalIgnoreCase) ||
-            col.Equals(PrefsTypeInfo.DateColumn, StringComparison.OrdinalIgnoreCase);
+            col.Equals(PrefsTypeInfo.DateColumn, StringComparison.OrdinalIgnoreCase) ||
+            col.Equals(PrefsTypeInfo.SeenColumn, StringComparison.OrdinalIgnoreCase);
 
         var propByName = new Dictionary<string, PropertyInfo>(StringComparer.OrdinalIgnoreCase);
         foreach (var p in _info.Props) propByName[p.Name] = p;
@@ -191,6 +195,13 @@ internal sealed class MySqlBackend<T> where T : class, new()
             await cmd.ExecuteNonQueryAsync();
         }
 
+        if (!existing.ContainsKey(PrefsTypeInfo.SeenColumn))
+        {
+            await using var cmd = new MySqlCommand($"ALTER TABLE {_tableName} ADD COLUMN {PrefsTypeInfo.SeenColumn} DATETIME NULL", conn);
+            try { await cmd.ExecuteNonQueryAsync(); }
+            catch (MySqlException ex) when (ex.Number == 1060) { /* Another server added the column. */ }
+        }
+
         string prev = PrefsTypeInfo.DateColumn;
         foreach (var p in _info.Props)
         {
@@ -213,7 +224,7 @@ internal sealed class MySqlBackend<T> where T : class, new()
         var conns = await (fast ? GetAllConnectionsFastAsync() : GetAllConnectionsAsync());
         if (conns.Count == 0) return false;
 
-        bool anyOk = false;
+        int saved = 0;
         foreach (var (key, conn) in conns)
         {
             try
@@ -223,7 +234,7 @@ internal sealed class MySqlBackend<T> where T : class, new()
                 await using var cmd = BuildUpsertCommand(conn, steamId, playerName, date, payload);
                 await cmd.ExecuteNonQueryAsync();
                 _debug($"MySQL [{key}]: Saved Player {playerName} ({steamId})", false);
-                anyOk = true;
+                saved++;
             }
             catch (Exception ex)
             {
@@ -234,7 +245,7 @@ internal sealed class MySqlBackend<T> where T : class, new()
                 try { await conn.DisposeAsync(); } catch { }
             }
         }
-        return anyOk;
+        return saved == _endpointCount;
     }
 
     public async Task<bool> SaveManyAsync(List<(ulong steamId, string playerName, DateTime date, T payload)> rows)
@@ -247,7 +258,7 @@ internal sealed class MySqlBackend<T> where T : class, new()
         var conns = await GetAllConnectionsAsync();
         if (conns.Count == 0) return false;
 
-        bool anyOk = false;
+        int saved = 0;
         foreach (var (key, conn) in conns)
         {
             try
@@ -265,7 +276,7 @@ internal sealed class MySqlBackend<T> where T : class, new()
                     }
                     await tx.CommitAsync();
                     _debug($"MySQL [{key}]: Saved {rows.Count} Player(s) In One Transaction", false);
-                    anyOk = true;
+                    saved++;
                 }
                 catch
                 {
@@ -282,7 +293,7 @@ internal sealed class MySqlBackend<T> where T : class, new()
                 try { await conn.DisposeAsync(); } catch { }
             }
         }
-        return anyOk;
+        return saved == _endpointCount;
     }
 
     private MySqlCommand BuildUpsertCommand(MySqlConnection conn, ulong steamId, string playerName, DateTime date, T payload)
@@ -317,7 +328,7 @@ internal sealed class MySqlBackend<T> where T : class, new()
         return cmd;
     }
 
-    public async Task<(string name, DateTime date, T payload)?> LoadAsync(ulong steamId, bool fast = false)
+    public async Task<(string name, DateTime date, T payload)?> LoadAsync(ulong steamId, bool fast = false, string? visitingPlayer = null)
     {
         var conns = await (fast ? GetAllConnectionsFastAsync() : GetAllConnectionsAsync());
         bool readSucceeded = false;
@@ -346,15 +357,19 @@ internal sealed class MySqlBackend<T> where T : class, new()
 
                 if (best == null || date > best.Value.date)
                 {
-                    var obj = new T();
-                    foreach (var p in _info.Props)
-                    {
-                        try { p.SetValue(obj, ReadColumn(reader, p)); } catch { }
-                    }
-                    best = (reader.GetString(PrefsTypeInfo.NameColumn), date, obj);
+                    best = (reader.GetString(PrefsTypeInfo.NameColumn), date, ReadPayload(reader));
                     bestKey = key;
                 }
                 readSucceeded = true;
+                if (visitingPlayer != null)
+                {
+                    await reader.DisposeAsync();
+                    await using var visit = new MySqlCommand(
+                        $"UPDATE {_tableName} SET {PrefsTypeInfo.SeenColumn} = NOW(), {PrefsTypeInfo.NameColumn} = @name WHERE {PrefsTypeInfo.PkColumn} = @id", conn);
+                    visit.Parameters.AddWithValue("@id", steamId);
+                    visit.Parameters.AddWithValue("@name", visitingPlayer);
+                    await visit.ExecuteNonQueryAsync();
+                }
             }
             catch (Exception ex)
             {
@@ -373,49 +388,79 @@ internal sealed class MySqlBackend<T> where T : class, new()
         return best;
     }
 
-    public async Task<List<(ulong steamId, string name, DateTime date, T payload)>> SearchAsync(string columnName, object value, bool fast = false)
+    public async Task<List<(ulong steamId, string name, DateTime date, T payload, bool matches)>> SearchAsync(
+        string columnName, object value, IEnumerable<ulong> cookieMatches)
     {
-        var results = new Dictionary<ulong, (string name, DateTime date, T payload)>();
-
-        var conns = await (fast ? GetAllConnectionsFastAsync() : GetAllConnectionsAsync());
-        foreach (var (key, conn) in conns)
+        var candidates = cookieMatches.ToHashSet();
+        var results = new Dictionary<ulong, (string name, DateTime date, T payload, bool matches)>();
+        var conns = await GetAllConnectionsFastAsync();
+        try
         {
-            try
+            var multipleSources = conns.Count > 1 || candidates.Count != 0;
+            if (multipleSources)
             {
-                if (!await EnsureTableOnAsync(key, conn)) continue;
-
-                await using var cmd = new MySqlCommand(
-                    $"SELECT * FROM {_tableName} WHERE {columnName} = @v", conn);
-                cmd.Parameters.AddWithValue("@v", value);
-
-                await using var reader = await cmd.ExecuteReaderAsync();
-                while (await reader.ReadAsync())
+                foreach (var (key, conn) in conns)
                 {
-                    var steamId = reader.GetUInt64(PrefsTypeInfo.PkColumn);
-                    var date    = reader.GetDateTime(PrefsTypeInfo.DateColumn);
-                    if (results.TryGetValue(steamId, out var ex) && ex.date >= date) continue;
-
-                    var obj = new T();
-                    foreach (var p in _info.Props)
+                    try
                     {
-                        try { p.SetValue(obj, ReadColumn(reader, p)); } catch { }
+                        if (!await EnsureTableOnAsync(key, conn)) continue;
+                        await using var find = new MySqlCommand(
+                            $"SELECT {PrefsTypeInfo.PkColumn} FROM {_tableName} WHERE {columnName} = @v", conn);
+                        find.Parameters.AddWithValue("@v", value);
+                        await using var reader = await find.ExecuteReaderAsync();
+                        while (await reader.ReadAsync()) candidates.Add(reader.GetUInt64(0));
                     }
-                    var name = "";
-                    try { name = reader.GetString(PrefsTypeInfo.NameColumn); } catch { }
-                    results[steamId] = (name, date, obj);
+                    catch (Exception ex) { _debug($"MySQL [{key}] search candidates: {ex.Message}", true); }
                 }
             }
-            catch (Exception ex)
+
+            // Read competing versions for candidate IDs only. Equal timestamps keep
+            // the first configured MySQL endpoint, exactly as LoadAsync does.
+            foreach (var (key, conn) in conns)
             {
-                _debug($"MySQL [{key}] SearchAsync error: {ex.Message}", true);
-            }
-            finally
-            {
-                try { await conn.DisposeAsync(); } catch { }
+                try
+                {
+                    if (!await EnsureTableOnAsync(key, conn)) continue;
+                    if (multipleSources)
+                    {
+                        foreach (var batch in candidates.Chunk(256)) await ReadRows(conn, batch);
+                    }
+                    else await ReadRows(conn, null);
+                }
+                catch (Exception ex) { _debug($"MySQL [{key}] SearchAsync error: {ex.Message}", true); }
             }
         }
+        finally
+        {
+            foreach (var (_, conn) in conns) await conn.DisposeAsync();
+        }
+        return results.Select(kv => (kv.Key, kv.Value.name, kv.Value.date, kv.Value.payload, kv.Value.matches)).ToList();
 
-        return results.Select(kv => (kv.Key, kv.Value.name, kv.Value.date, kv.Value.payload)).ToList();
+        async Task ReadRows(MySqlConnection conn, ulong[]? ids)
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.Parameters.AddWithValue("@v", value);
+            var filter = $"{columnName} = @v";
+            if (ids != null)
+            {
+                var parameters = new string[ids.Length];
+                for (var i = 0; i < ids.Length; i++)
+                {
+                    parameters[i] = $"@id{i}";
+                    cmd.Parameters.AddWithValue(parameters[i], ids[i]);
+                }
+                filter = $"{PrefsTypeInfo.PkColumn} IN ({string.Join(", ", parameters)})";
+            }
+            cmd.CommandText = $"SELECT *, ({columnName} = @v) FROM {_tableName} WHERE {filter}";
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                var id = reader.GetUInt64(PrefsTypeInfo.PkColumn);
+                var date = reader.GetDateTime(PrefsTypeInfo.DateColumn);
+                if (results.TryGetValue(id, out var previous) && previous.date >= date) continue;
+                results[id] = (reader.GetString(PrefsTypeInfo.NameColumn), date, ReadPayload(reader), reader.GetBoolean(reader.FieldCount - 1));
+            }
+        }
     }
 
     public async Task<bool> DeleteAsync(ulong steamId)
@@ -423,17 +468,18 @@ internal sealed class MySqlBackend<T> where T : class, new()
         var conns = await GetAllConnectionsAsync();
         if (conns.Count == 0) return false;
 
-        bool anyOk = false;
+        int deleted = 0;
         foreach (var (key, conn) in conns)
         {
             try
             {
+                if (!await EnsureTableOnAsync(key, conn)) continue;
                 await using var cmd = new MySqlCommand(
                     $"DELETE FROM {_tableName} WHERE {PrefsTypeInfo.PkColumn} = @id", conn);
                 cmd.Parameters.Add("@id", MySqlDbType.UInt64).Value = steamId;
                 await cmd.ExecuteNonQueryAsync();
                 _debug($"MySQL [{key}]: deleted player {steamId}", false);
-                anyOk = true;
+                deleted++;
             }
             catch (Exception ex)
             {
@@ -444,7 +490,7 @@ internal sealed class MySqlBackend<T> where T : class, new()
                 try { await conn.DisposeAsync(); } catch { }
             }
         }
-        return anyOk;
+        return deleted == _endpointCount;
     }
 
     public async Task<bool> DeleteOldAsync(int days)
@@ -454,6 +500,8 @@ internal sealed class MySqlBackend<T> where T : class, new()
         var conns = await GetAllConnectionsAsync();
         if (conns.Count == 0) return false;
 
+        const string cutoff = "NOW() - INTERVAL @Days DAY";
+        string expiredWhere = $"{PrefsTypeInfo.DateColumn} < {cutoff} AND ({PrefsTypeInfo.SeenColumn} IS NULL OR {PrefsTypeInfo.SeenColumn} < {cutoff})";
         bool anyOk = false;
         foreach (var (key, conn) in conns)
         {
@@ -461,7 +509,7 @@ internal sealed class MySqlBackend<T> where T : class, new()
             {
                 var expired = new List<(ulong steamId, string name, DateTime date)>();
                 await using (var select = new MySqlCommand(
-                    $"SELECT {PrefsTypeInfo.PkColumn}, {PrefsTypeInfo.NameColumn}, {PrefsTypeInfo.DateColumn} FROM {_tableName} WHERE {PrefsTypeInfo.DateColumn} < NOW() - INTERVAL @Days DAY", conn))
+                    $"SELECT {PrefsTypeInfo.PkColumn}, {PrefsTypeInfo.NameColumn}, {PrefsTypeInfo.DateColumn} FROM {_tableName} WHERE {expiredWhere}", conn))
                 {
                     select.Parameters.Add("@Days", MySqlDbType.Int32).Value = days;
                     await using var r = await select.ExecuteReaderAsync();
@@ -476,7 +524,7 @@ internal sealed class MySqlBackend<T> where T : class, new()
                         _debug($"MySQL [{key}] Cleanup: Removed {e.name} ({e.steamId}) — Last Active {e.date:yyyy-MM-dd HH:mm:ss}", false);
 
                     await using var cmd = new MySqlCommand(
-                        $"DELETE FROM {_tableName} WHERE {PrefsTypeInfo.DateColumn} < NOW() - INTERVAL @Days DAY", conn);
+                        $"DELETE FROM {_tableName} WHERE {expiredWhere}", conn);
                     cmd.Parameters.Add("@Days", MySqlDbType.Int32).Value = days;
                     await cmd.ExecuteNonQueryAsync();
                 }
@@ -529,6 +577,16 @@ internal sealed class MySqlBackend<T> where T : class, new()
         if (t == typeof(bool))     return MySqlDbType.Byte;
         if (t == typeof(DateTime)) return MySqlDbType.DateTime;
         return MySqlDbType.VarChar;
+    }
+
+    private T ReadPayload(MySqlDataReader reader)
+    {
+        var payload = new T();
+        foreach (var property in _info.Props)
+        {
+            try { property.SetValue(payload, ReadColumn(reader, property)); } catch { }
+        }
+        return payload;
     }
 
     private static object ReadColumn(MySqlDataReader r, PropertyInfo p)

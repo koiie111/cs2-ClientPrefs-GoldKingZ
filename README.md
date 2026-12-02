@@ -44,6 +44,8 @@ If every configured MySQL endpoint fails to read, the player stays unavailable. 
 
 ### Plugin Installation
 
+Servers sharing a MySQL preferences table should upgrade together. The core automatically adds a nullable `ClientPrefs$LastSeen` column to existing tables. Earlier cores can remove that column during schema migration. Visits update the player's name and activity time. Saved preference values and their `DateAndTime` change when a plugin writes them. Concurrent edits from different servers still use whole-row saves.
+
 1. Download the latest `ClientPrefs-GoldKingZ.x.x.x.zip` release
 2. Extract contents to your `csgo` directory
 3. Restart your server
@@ -250,6 +252,8 @@ public override void Unload(bool hotReload)
 | `DropPlayer(..., done: dropped => { })`       | Optional callback — `true` = wiped                     |
  
 > `DropPlayer` by `steamId` works even if the player is **offline** (deletes from storage). Wipes only the backends this store has enabled.
+
+Wait for the completion callback before editing a profile being reset. A successful drop applies the configured in-memory reset after every enabled backend and configured MySQL endpoint confirms deletion. A failed drop preserves the loaded profile. Some copies may already have been deleted, so retry `DropPlayer` after the storage issue clears.
  
 ### Lifecycle
  

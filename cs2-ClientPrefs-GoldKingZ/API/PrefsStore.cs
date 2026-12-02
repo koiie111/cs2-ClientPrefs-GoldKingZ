@@ -28,6 +28,8 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         public Task<Backend>? MySqlReceipt;
     }
 
+    private sealed record PendingDrop(Task<bool> Receipt, List<Action<bool>> Callbacks);
+
     private readonly PrefsTypeInfo _info = PrefsTypeInfo.Of<T>();
     private readonly ClientPrefsOptions _opts;
     private readonly CookiesBackend<T>? _cookies;
@@ -37,6 +39,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     private readonly ClientPrefsApiImpl _api;
     private readonly Dictionary<int, Envelope> _bySlot = new();
     private readonly Dictionary<ulong, Envelope> _disconnected = new();
+    private readonly Dictionary<ulong, PendingDrop> _drops = new();
     private Task _tail;
     private readonly List<Task> _reads = new();
     private Task<bool>? _cookiesReady;
@@ -310,7 +313,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
             try
             {
                 if (CookiesOn && readable) cookie = _cookies!.GetCached(steamId);
-                if (MySqlOn) mysql = await _mysql!.LoadAsync(steamId);
+                if (MySqlOn) mysql = await _mysql!.LoadAsync(steamId, visitingPlayer: name);
             }
             catch (Exception ex)
             {
@@ -370,7 +373,17 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         {
             foreach (var property in _info.Props)
                 if (property.GetValue(stored) is { } value) property.SetValue(payload, value);
-            env.NeedsSave = Enabled;
+            if (cookie.HasValue)
+            {
+                var name = env.PlayerName;
+                var steamId = env.SteamId;
+                var seen = DateTime.Now;
+                _ = Queue(() =>
+                {
+                    _cookies!.RecordVisit(steamId, name, seen);
+                    return Task.FromResult(true);
+                });
+            }
         }
         env.Date = date;
         env.Payload = payload;
@@ -589,9 +602,13 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
                     sqlValue = CookiesBackend<T>.FloatToStorage((float)converted);
 
                 string column = byName ? PrefsTypeInfo.NameColumn : prop!.Name;
-                foreach (var (steamId, name, date, payload) in await _mysql!.SearchAsync(column, sqlValue, fast: true))
-                    if (!merged.TryGetValue(steamId, out var ex) || date > ex.date)
-                        merged[steamId] = (name, date, payload);
+                foreach (var (steamId, name, date, payload, matches) in await _mysql!.SearchAsync(column, sqlValue, merged.Keys))
+                {
+                    var cookie = CookiesOn && CookiesReady ? _cookies!.GetCached(steamId) : null;
+                    if (cookie.HasValue && cookie.Value.date > date) continue;
+                    if (matches) merged[steamId] = (name, date, payload);
+                    else merged.Remove(steamId);
+                }
             }
 
             await OnGameThread(() =>
@@ -683,14 +700,14 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
     public void ModifyAndSave(ulong steamId, Action<T> modify, Action<bool>? done = null)
     {
-        if (_closed) { DeliverDone(done, false); return; }
+        if (_closed || _drops.ContainsKey(steamId)) { DeliverDone(done, false); return; }
         var online = FindBySteamId(steamId, out var slot);
         if (online != null)
         {
             Server.NextFrame(() =>
             {
                 if (_closed || !_bySlot.TryGetValue(slot, out var active) ||
-                    !ReferenceEquals(active, online) || !active.Ready)
+                    !ReferenceEquals(active, online) || !active.Ready || _drops.ContainsKey(steamId))
                 {
                     DeliverDone(done, false);
                     return;
@@ -782,7 +799,11 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
     public void ForceSaveSlot(int slot, Action<bool>? done = null)
     {
-        if (!_bySlot.TryGetValue(slot, out var env) || !env.Ready) { DeliverDone(done, false); return; }
+        if (!_bySlot.TryGetValue(slot, out var env) || !env.Ready || _drops.ContainsKey(env.SteamId))
+        {
+            DeliverDone(done, false);
+            return;
+        }
         var targets = Dirty(env, Enabled);
         if (targets == Backend.None)
         {
@@ -849,78 +870,74 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
 
     public void DropSteam(ulong steamId, Action<bool>? done = null)
     {
-        if (FindBySteamId(steamId, out var slot) != null) { DropSlot(slot, done); return; }
-        var existed = _disconnected.Remove(steamId);
-        QueueDelete(steamId, existed, done);
-    }
-
-    public void DropSlot(int slot, Action<bool>? done = null)
-    {
-        if (!_bySlot.TryGetValue(slot, out var env))
+        if (_closed) { DeliverDone(done, false); return; }
+        if (_drops.TryGetValue(steamId, out var pending))
         {
-            DeliverDone(done, false);
-            return;
-        }
-        if (CookiesOn && _cookiesReady is { IsCompleted: true } && !CookiesReady)
-        {
-            DeliverDone(done, false);
+            if (done != null) pending.Callbacks.Add(done);
             return;
         }
 
-        _bySlot.Remove(slot);
-        _disconnected.Remove(env.SteamId);
-        if (!_opts.PrefsAPI_LoadDefaultAfterDrop)
-        {
-            _api.Readiness.Failed(env.Session, this);
-            QueueDelete(env.SteamId, true, done);
-            return;
-        }
+        var online = FindBySteamId(steamId, out _);
+        var originalSession = online?.Session;
+        _disconnected.TryGetValue(steamId, out var detached);
 
-        var fresh = new Envelope { Session = env.Session, PlayerName = env.PlayerName, Date = DateTime.Now };
-        _bySlot.Add(slot, fresh);
-        if (env.Ready || Enabled == Backend.None)
+        void Apply()
         {
-            QueueDelete(env.SteamId, true, done);
+            if (_disconnected.TryGetValue(steamId, out var saved) &&
+                (ReferenceEquals(saved, online) || ReferenceEquals(saved, detached)))
+                _disconnected.Remove(steamId);
+            var active = FindBySteamId(steamId, out var slot);
+            if (active == null || (!ReferenceEquals(active, online) && !ReferenceEquals(active, detached))) return;
+            _bySlot.Remove(slot);
+            if (!_opts.PrefsAPI_LoadDefaultAfterDrop && ReferenceEquals(active.Session, originalSession))
+            {
+                _api.Readiness.Failed(active.Session, this);
+                return;
+            }
+            var fresh = new Envelope { Session = active.Session, PlayerName = active.PlayerName, Date = DateTime.Now };
+            _bySlot.Add(slot, fresh);
             FinishLoad(fresh, null, null);
+        }
+
+        if (Enabled == Backend.None)
+        {
+            Apply();
+            DeliverDone(done, online != null || detached != null);
             return;
         }
 
-        // A load may have failed. Only expose writable defaults once the row
-        // has actually been deleted, otherwise a later save could replace it.
-        QueueDelete(env.SteamId, true, done, ok =>
-        {
-            if (!_api.Readiness.IsCurrent(fresh.Session) || !_bySlot.TryGetValue(slot, out var current)
-                || !ReferenceEquals(current, fresh)) return;
-            if (ok) FinishLoad(fresh, null, null);
-            else _api.Readiness.Failed(fresh.Session, this);
-        });
-    }
-
-    private void QueueDelete(ulong steamId, bool existed, Action<bool>? done, Action<bool>? apply = null)
-    {
-        if (_closed || Enabled == Backend.None) { DeliverDone(done, !_closed && existed); return; }
-        _ = Queue(async () =>
+        var callbacks = new List<Action<bool>>();
+        if (done != null) callbacks.Add(done);
+        var receipt = Queue(async () =>
         {
             bool ok = false;
             try { ok = await DeleteFromBackendsAsync(steamId); }
             catch (Exception ex) { _debug($"DropPlayer error: {ex.Message}", true); }
-            if (apply == null) DeliverDone(done, ok);
-            else Server.NextWorldUpdate(() =>
+            Server.NextWorldUpdate(() =>
             {
-                apply(ok);
-                DeliverDone(done, ok);
+                _drops.Remove(steamId);
+                if (ok && !_closed) Apply();
+                foreach (var callback in callbacks) DeliverDone(callback, ok);
             });
             return ok;
         });
+        _drops.Add(steamId, new PendingDrop(receipt, callbacks));
+    }
+
+    public void DropSlot(int slot, Action<bool>? done = null)
+    {
+        if (_bySlot.TryGetValue(slot, out var env)) DropSteam(env.SteamId, done);
+        else DeliverDone(done, false);
     }
 
     private sealed record Write(ulong SteamId, string Name, DateTime Date, T Payload,
-                                Backend Targets, Envelope? Owner);
+                                Backend Targets, Envelope? Owner, Task<bool>? PriorDrop = null);
 
     private Write Capture(Envelope env, Backend targets)
     {
         env.Date = DateTime.Now;
-        return new Write(env.SteamId, env.PlayerName, env.Date, Clone(env.Payload), targets, env);
+        return new Write(env.SteamId, env.PlayerName, env.Date, Clone(env.Payload), targets, env,
+            _drops.GetValueOrDefault(env.SteamId)?.Receipt);
     }
 
     private async Task<Backend> WriteRows(IReadOnlyList<Write> writes)
@@ -928,14 +945,21 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         var committed = Backend.None;
         foreach (var backend in new[] { Backend.Cookies, Backend.MySql })
         {
-            var rows = writes.Where(row => (row.Targets & backend) != 0)
+            // Disconnect, map end or unload can capture the old envelope before the
+            // game thread sees the delete receipt. Its queued write may only run if deletion failed.
+            var rows = writes.Where(row => (row.Targets & backend) != 0 &&
+                                           row.PriorDrop is not { IsCompletedSuccessfully: true, Result: true })
                 .Select(row =>
                 {
                     var copy = Clone(row.Payload);
                     _info.FillNullStrings(copy);
                     return (row.SteamId, row.Name, row.Date, copy);
                 }).ToList();
-            if (rows.Count == 0) continue;
+            if (rows.Count == 0)
+            {
+                if (writes.Any(row => (row.Targets & backend) != 0)) committed |= backend;
+                continue;
+            }
             try
             {
                 bool ok = backend == Backend.Cookies

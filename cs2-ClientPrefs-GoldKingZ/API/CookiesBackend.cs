@@ -116,6 +116,17 @@ internal sealed class CookiesBackend<T> where T : class, new()
         _cache.TryRemove(steamId, out _);
     });
 
+    public void RecordVisit(ulong steamId, string name, DateTime seen) => WithDatabase(() =>
+    {
+        using var cmd = Conn.CreateCommand();
+        cmd.CommandText = $"UPDATE {_tableName} SET {PrefsTypeInfo.SeenColumn} = @seen, {PrefsTypeInfo.NameColumn} = @name WHERE {PrefsTypeInfo.PkColumn} = @id";
+        cmd.Parameters.AddWithValue("@seen", seen.ToString("yyyy-MM-dd HH:mm:ss"));
+        cmd.Parameters.AddWithValue("@name", name);
+        cmd.Parameters.AddWithValue("@id", (long)steamId);
+        if (cmd.ExecuteNonQuery() != 0 && _cache.TryGetValue(steamId, out var row))
+            _cache[steamId] = (name, row.date, row.payload);
+    });
+
     public void RemoveOld(int days)
     {
         if (days < 1) return;
@@ -124,13 +135,12 @@ internal sealed class CookiesBackend<T> where T : class, new()
             var cutoff = DateTime.Now.AddDays(-days);
             var cutoffText = cutoff.ToString("yyyy-MM-dd HH:mm:ss");
             using var cmd = Conn.CreateCommand();
-            cmd.CommandText = $"DELETE FROM {_tableName} WHERE {PrefsTypeInfo.DateColumn} < @cutoff";
+            cmd.CommandText = $"DELETE FROM {_tableName} WHERE {PrefsTypeInfo.DateColumn} < @cutoff AND ({PrefsTypeInfo.SeenColumn} IS NULL OR {PrefsTypeInfo.SeenColumn} < @cutoff) RETURNING {PrefsTypeInfo.PkColumn}";
             cmd.Parameters.AddWithValue("@cutoff", cutoffText);
-            cmd.ExecuteNonQuery();
-
-            foreach (var row in _cache)
-                if (string.CompareOrdinal(row.Value.date.ToString("yyyy-MM-dd HH:mm:ss"), cutoffText) < 0)
-                    _cache.TryRemove(row.Key, out _);
+            var removed = new List<ulong>();
+            using (var reader = cmd.ExecuteReader())
+                while (reader.Read()) removed.Add((ulong)reader.GetInt64(0));
+            foreach (var id in removed) _cache.TryRemove(id, out _);
         });
     }
 
@@ -157,6 +167,7 @@ internal sealed class CookiesBackend<T> where T : class, new()
     {
         var cols = new List<string>
         {
+            $"{PrefsTypeInfo.SeenColumn} TEXT",
             $"{PrefsTypeInfo.NameColumn} TEXT NOT NULL DEFAULT ''",
             $"{PrefsTypeInfo.PkColumn} INTEGER PRIMARY KEY",
             $"{PrefsTypeInfo.DateColumn} TEXT NOT NULL DEFAULT ''",
@@ -182,7 +193,8 @@ internal sealed class CookiesBackend<T> where T : class, new()
         bool IsReserved(string col) =>
             col.Equals(PrefsTypeInfo.NameColumn, StringComparison.OrdinalIgnoreCase) ||
             col.Equals(PrefsTypeInfo.PkColumn,   StringComparison.OrdinalIgnoreCase) ||
-            col.Equals(PrefsTypeInfo.DateColumn,  StringComparison.OrdinalIgnoreCase);
+            col.Equals(PrefsTypeInfo.DateColumn,  StringComparison.OrdinalIgnoreCase) ||
+            col.Equals(PrefsTypeInfo.SeenColumn,  StringComparison.OrdinalIgnoreCase);
 
         var propByName = new Dictionary<string, PropertyInfo>(StringComparer.OrdinalIgnoreCase);
         foreach (var p in _info.Props) propByName[p.Name] = p;
@@ -210,6 +222,9 @@ internal sealed class CookiesBackend<T> where T : class, new()
             RebuildTable();
             return;
         }
+
+        if (!existing.ContainsKey(PrefsTypeInfo.SeenColumn))
+            AddColumn(PrefsTypeInfo.SeenColumn, "TEXT");
 
         if (!existing.ContainsKey(PrefsTypeInfo.NameColumn))
         {
@@ -253,6 +268,7 @@ internal sealed class CookiesBackend<T> where T : class, new()
 
         var newCols = new List<string>
         {
+            $"{PrefsTypeInfo.SeenColumn} TEXT",
             $"{PrefsTypeInfo.NameColumn} TEXT NOT NULL DEFAULT ''",
             $"{PrefsTypeInfo.PkColumn} INTEGER PRIMARY KEY",
             $"{PrefsTypeInfo.DateColumn} TEXT NOT NULL DEFAULT ''",
@@ -267,7 +283,7 @@ internal sealed class CookiesBackend<T> where T : class, new()
             while (r.Read()) existingCols.Add(r.GetString(1));
         }
 
-        var keepCols = new List<string> { PrefsTypeInfo.NameColumn, PrefsTypeInfo.PkColumn, PrefsTypeInfo.DateColumn };
+        var keepCols = new List<string> { PrefsTypeInfo.NameColumn, PrefsTypeInfo.PkColumn, PrefsTypeInfo.DateColumn, PrefsTypeInfo.SeenColumn };
         keepCols.AddRange(_info.Props.Select(p => p.Name).Where(n => existingCols.Contains(n)));
         var colList = string.Join(", ", keepCols.Where(existingCols.Contains));
 
