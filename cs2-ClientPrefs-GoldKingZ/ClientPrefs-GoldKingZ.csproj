@@ -47,10 +47,4 @@
         <Copy SourceFiles="@(NativeWin)" DestinationFolder="$(PluginOutputDir)" SkipUnchangedFiles="false" />
     </Target>
 
-    <Target Name="CopyLangFolder" AfterTargets="Build">
-        <ItemGroup>
-            <LangFiles Include="$(ProjectDir)lang\**\*.*" />
-        </ItemGroup>
-        <Copy SourceFiles="@(LangFiles)" DestinationFiles="@(LangFiles->'$(PluginOutputDir)lang\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="false" />
-    </Target>
 </Project>
