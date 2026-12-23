@@ -303,7 +303,6 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
             return;
         }
 
-        _api.Readiness.Started(session, this);
         _ = QueueRead(async () =>
         {
             (string name, DateTime date, T payload)? cookie = null;
@@ -330,15 +329,10 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
                     RestoreDisconnected(unsaved, session, name);
                     return;
                 }
-                if (!readable)
-                {
-                    _api.Readiness.Failed(session, this);
-                    return;
-                }
+                if (!readable) return;
                 try { FinishLoad(env, cookie, mysql); }
                 catch (Exception ex)
                 {
-                    _api.Readiness.Failed(session, this);
                     _debug($"Applying preferences for {steamId} failed: {ex.Message}", true);
                 }
             });
@@ -353,7 +347,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         env.PlayerName = name;
         env.GoneRetryUsed = false;
         _bySlot[session.Slot] = env;
-        _api.Readiness.Finished(session, this);
+        _api.Readiness.Changed(session);
     }
 
     private bool CookiesReady => _cookiesReady is { IsCompletedSuccessfully: true, Result: true };
@@ -390,16 +384,12 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
         env.CookiesBaseline = env.MySqlBaseline = Clone(payload);
         env.Ready = true;
         if (DebugEnabled) _debug($"Player {env.PlayerName} ready in {TableName}: [{DumpValues(payload)}]", false);
-        _api.Readiness.Finished(env.Session, this);
+        _api.Readiness.Changed(env.Session);
     }
 
     private bool TryGetReadyEnvelope(int slot, out Envelope env)
     {
-        if (_bySlot.TryGetValue(slot, out env!))
-        {
-            if (env.Ready) return true;
-            _api.Readiness.ShowWait(env.Session);
-        }
+        if (_bySlot.TryGetValue(slot, out env!) && env.Ready) return true;
         env = null!;
         return false;
     }
@@ -407,10 +397,10 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     public bool TryGetValue(CCSPlayerController player, out T data)
     {
         if (player is { IsValid: true, IsBot: false, IsHLTV: false } &&
-            _bySlot.TryGetValue(player.Slot, out var env) && env.SteamId == player.SteamID)
+            _bySlot.TryGetValue(player.Slot, out var env) && env.SteamId == player.SteamID && env.Ready)
         {
-            if (env.Ready) { data = env.Payload; return true; }
-            _api.Readiness.ShowWait(env.Session, player);
+            data = env.Payload;
+            return true;
         }
         data = null!;
         return false;
@@ -441,7 +431,6 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
     {
         var env = FindBySteamId(steamId, out _);
         if (env is { Ready: true }) { data = env.Payload; return true; }
-        if (env != null) _api.Readiness.ShowWait(env.Session);
         data = null!;
         return false;
     }
@@ -889,11 +878,7 @@ internal sealed class PrefsStore<T> : IPrefsStore<T>, IStoreLifecycle where T : 
             var active = FindBySteamId(steamId, out var slot);
             if (active == null || (!ReferenceEquals(active, online) && !ReferenceEquals(active, detached))) return;
             _bySlot.Remove(slot);
-            if (!_opts.PrefsAPI_LoadDefaultAfterDrop && ReferenceEquals(active.Session, originalSession))
-            {
-                _api.Readiness.Failed(active.Session, this);
-                return;
-            }
+            if (!_opts.PrefsAPI_LoadDefaultAfterDrop && ReferenceEquals(active.Session, originalSession)) return;
             var fresh = new Envelope { Session = active.Session, PlayerName = active.PlayerName, Date = DateTime.Now };
             _bySlot.Add(slot, fresh);
             FinishLoad(fresh, null, null);

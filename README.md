@@ -146,7 +146,7 @@ data.Volume = 75;
  
 That's it. Changes are tracked automatically and saved on disconnect or map end.
  
-> **Note:** `TryGetValue` returns `false` while a player's data is still loading. The player automatically gets a chat message to wait, and another when everything is loaded. Just handle the `false` return and let the player retry.
+> **Note:** `TryGetValue` returns `false` while a player's data is loading. Use `OnPlayerLoaded` to run a callback when the data becomes available.
  
 ---
  
@@ -295,9 +295,7 @@ csgo/
     │       ├── SQLitePCLRaw.core.dll
     │       ├── SQLitePCLRaw.provider.e_sqlite3.dll
     │       ├── e_sqlite3.dll                            ← Native SQLite (Windows)
-    │       ├── libe_sqlite3.so                          ← Native SQLite (Linux)
-    │       └── lang/
-    │           └── en.json                              ← Chat messages
+    │       └── libe_sqlite3.so                          ← Native SQLite (Linux)
     └── shared/
         └── ClientPrefs-GoldKingZ.Shared/
             └── ClientPrefs-GoldKingZ.Shared.dll         ← API reference for developers

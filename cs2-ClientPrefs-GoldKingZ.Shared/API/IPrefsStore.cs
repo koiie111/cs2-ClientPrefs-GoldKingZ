@@ -33,13 +33,6 @@ public interface IPrefsStore<T> where T : class, new()
     //  and saved automatically on disconnect / map end.
     // ##########################################################
 
-    /// <summary>
-    /// To all TryGetValue if not loaded yet and player rush to use it 
-    /// ClientPrefs will send message to player to wait "PrintToChatToPlayer.ClientPrefs.Loading"
-    /// Then send "PrintToChatToPlayer.ClientPrefs.Loaded" once it ready 
-    /// Note: these messages only send who rush TryGetValue without waiting his ClientPrefs to be load
-    /// </summary>
-
     /// <summary>Get data by player controller. Returns false if not loaded yet.</summary>
     bool TryGetValue(CCSPlayerController player, out T data);
 

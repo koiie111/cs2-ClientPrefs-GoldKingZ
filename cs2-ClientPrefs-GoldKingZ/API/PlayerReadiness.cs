@@ -10,9 +10,6 @@ internal sealed class PlayerReadiness(Func<IStoreLifecycle[]> stores)
     {
         public required int Slot;
         public required ulong SteamId;
-        public bool WaitShown;
-        public long LastWait;
-        internal readonly HashSet<IStoreLifecycle> Pending = new();
         internal readonly Dictionary<long, Waiter> Waiters = new();
     }
 
@@ -70,16 +67,6 @@ internal sealed class PlayerReadiness(Func<IStoreLifecycle[]> stores)
             waiter.Scheduled = true;
             Server.NextFrame(() => Deliver(session, id));
         }
-
-        if (session.WaitShown && session.Pending.Count == 0)
-        {
-            session.WaitShown = false;
-            Server.NextFrame(() =>
-            {
-                if (IsCurrent(session) && session.Pending.Count == 0 && FindLive(session) is { } player)
-                    Print(player, "PrintToChatToPlayer.ClientPrefs.Loaded");
-            });
-        }
     }
 
     private void Deliver(Session session, long id)
@@ -102,49 +89,12 @@ internal sealed class PlayerReadiness(Func<IStoreLifecycle[]> stores)
         catch (InvalidOperationException) { return null; }
     }
 
-    public void ShowWait(Session session, CCSPlayerController? player = null)
-    {
-        if (!IsCurrent(session) || session.Pending.Count == 0) return;
-        var now = Environment.TickCount64;
-        if (session.WaitShown && now - session.LastWait < 3000) return;
-        player ??= FindLive(session);
-        if (player == null) return;
-        if (!Print(player, "PrintToChatToPlayer.ClientPrefs.Loading")) return;
-        session.WaitShown = true;
-        session.LastWait = now;
-    }
-
-    private static bool Print(CCSPlayerController player, string key)
-    {
-        try
-        {
-            LoadNotifier.AdvancedPlayerPrintToChat(player, null!, MainPlugin.Instance.Localizer[key]);
-            return true;
-        }
-        catch { return false; }
-    }
-
-    public void Started(Session session, IStoreLifecycle store) => session.Pending.Add(store);
-
-    public void Finished(Session session, IStoreLifecycle store)
-    {
-        session.Pending.Remove(store);
-        Changed(session);
-    }
-
-    public void Failed(Session session, IStoreLifecycle store)
-    {
-        session.Pending.Remove(store);
-        session.WaitShown = false;
-    }
-
     public void StoresChanged(IStoreLifecycle? removed = null)
     {
         foreach (var session in _sessions.Values)
         {
             if (removed != null)
             {
-                session.Pending.Remove(removed);
                 foreach (var (id, waiter) in session.Waiters)
                     if (ReferenceEquals(waiter.Store, removed)) session.Waiters.Remove(id);
             }

@@ -7,7 +7,7 @@ namespace ClientPrefs_GoldKingZ;
 public sealed class MainPlugin : BasePlugin
 {
     public override string ModuleName => "Shared player Preferences API Per-Plugin Isolation With [Cookies(SQLite) + MySQL]";
-    public override string ModuleVersion => "1.0.4";
+    public override string ModuleVersion => "1.0.4+4ill.1";
     public override string ModuleAuthor => "Gold KingZ";
     public override string ModuleDescription => "https://github.com/oqyh";
 	public static MainPlugin Instance { get; set; } = null!;
